@@ -392,6 +392,8 @@ sudo journalctl -u somfyProtect2mqtt.service -f
 
 ## Development
 
+Renovate checks dependencies daily through [GitHub Actions](.github/workflows/renovate.yml). Before running it, add a repository secret named `RENOVATE_TOKEN` containing a classic GitHub personal access token with `public_repo` (public repository) or `repo` (private repository) and `workflow` scopes. You can also start it manually from the Actions tab.
+
 This code is based on reverse engineering of the Android Mobile App.
 
 - https://apkgk.com/APK-Downloader?package=com.myfox.android.mss
