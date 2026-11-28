@@ -49,6 +49,7 @@ Thumbs.db
 # IDEs et éditeurs
 # ============================================
 .vscode/
+.serena/
 .idea/
 *.swp
 *.swo
