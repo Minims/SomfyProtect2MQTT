@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Optional
 import pytz
 import requests
 import schedule
+from business.alarm_state import get_site_revision
+from business.availability import report_api_failure, report_api_success, with_availability
 from business.mqtt import mqtt_publish, publish_device_state, publish_site_state, register_subscribe_topic
 from business.tempfiles import remove_temp_file, write_temp_bytes
 from business.watermark import insert_watermark
@@ -29,6 +31,7 @@ from homeassistant.ha_discovery import (
     ha_discovery_cameras,
     ha_discovery_devices,
     ha_discovery_history,
+    ha_discovery_sos,
 )
 from somfy_protect.api import SIREN_TEST_SOUNDS, SomfyProtectApi
 from somfy_protect.api.devices.category import Category
@@ -166,7 +169,10 @@ def _publish_config(mqtt_client: MQTTClient, config: Optional[dict], payload: Op
     mqtt_publish(
         mqtt_client=mqtt_client,
         topic=config.get("topic"),
-        payload=payload if payload is not None else config.get("config"),
+        payload=with_availability(
+            payload if payload is not None else config.get("config"),
+            getattr(mqtt_client, "availability_topic", None),
+        ),
         retain=True,
     )
 
@@ -215,7 +221,8 @@ def ha_sites_config(
             homeassistant_config=homeassistant_config,
         )
         site_extended = ha_discovery_alarm_actions(site=my_site, mqtt_config=mqtt_config)
-        for site_config in [site, site_extended]:
+        site_sos = ha_discovery_sos(site=my_site, mqtt_config=mqtt_config)
+        for site_config in [site, site_extended, site_sos]:
             _publish_and_subscribe(mqtt_client, site_config)
 
         history = ha_discovery_history(
@@ -542,20 +549,35 @@ def update_sites_status(
 ) -> None:
     """Update sites status (including history)."""
     LOGGER.info("Update Sites Status")
+    availability = getattr(mqtt_client, "availability", None)
+    generation = availability.generation if availability is not None else None
+    has_published_state = False
+    network_error = None
     for site_id in my_sites_id:
         try:
+            revision = get_site_revision(site_id)
             site = api.get_site(site_id=site_id)
             LOGGER.info("Update {} Status".format(site.label))
 
             try:
-                publish_site_state(mqtt_client, mqtt_config, site_id, site.security_level)
+                published = publish_site_state(
+                    mqtt_client, mqtt_config, site_id, site.security_level, expected_revision=revision
+                )
             except (OSError, ValueError) as e:
                 LOGGER.warning("Error while updating MQTT: {}".format(e))
                 continue
-        except RemoteDisconnected:
-            LOGGER.info("Retrying...")
-        except (requests.exceptions.RequestException, KeyError, ValueError) as e:
+            has_published_state = has_published_state or published
+        # Requests JSONDecodeError is both a ValueError and a RequestException.
+        except (KeyError, ValueError) as e:
             LOGGER.warning("Error while refreshing site: {}".format(e))
+            continue
+        except RemoteDisconnected as e:
+            LOGGER.info("Retrying...")
+            network_error = e
+            continue
+        except requests.exceptions.RequestException as e:
+            LOGGER.warning("Error while refreshing site: {}".format(e))
+            network_error = e
             continue
 
         try:
@@ -563,6 +585,11 @@ def update_sites_status(
         except (requests.exceptions.RequestException, KeyError, ValueError) as e:
             LOGGER.warning("Error while getting site history: {}".format(e))
             continue
+
+    if has_published_state:
+        report_api_success(mqtt_client, generation)
+    elif network_error is not None:
+        report_api_failure(mqtt_client, network_error)
 
 
 def _history_attributes(event: dict) -> dict:

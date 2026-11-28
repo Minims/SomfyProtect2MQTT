@@ -8,6 +8,7 @@ import ssl
 import threading
 import time
 import uuid
+from concurrent.futures import CancelledError
 
 import websocket
 from business.mqtt import mqtt_publish, publish_snapshot_bytes
@@ -63,6 +64,14 @@ class SomfyProtectWebsocket:
         self.api = api
         self.sso = sso
         self.last_message_at = time.time()
+        self._owned_webrtc_sessions = set()
+        self._requested_webrtc_sessions = set()
+        self._webrtc_session_context = {}
+        self._webrtc_current_sessions = {}
+        self._webrtc_reconnect_tasks = {}
+        self._webrtc_reconnect_attempts = {}
+        self._close_lock = threading.Lock()
+        self._closing = False
         self._io_queue = queue.Queue(maxsize=SNAPSHOT_QUEUE_MAXSIZE)
         self._io_worker_stop = threading.Event()
         self._io_worker = threading.Thread(target=self._io_worker_loop, daemon=True)
@@ -100,9 +109,20 @@ class SomfyProtectWebsocket:
         )
 
     def _run_event_loop(self):
-        """Run the event loop in a dedicated thread"""
+        """Run and drain the event loop in its owning thread."""
         asyncio.set_event_loop(self.loop)
-        self.loop.run_forever()
+        try:
+            self.loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(self.loop)
+            for task in pending:
+                task.cancel()
+            self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self.loop.run_until_complete(self.loop.shutdown_asyncgens())
+            self.loop.run_until_complete(self.loop.shutdown_default_executor(timeout=2))
+            self.loop.close()
+            asyncio.set_event_loop(None)
+            LOGGER.info("Event loop closed successfully")
 
     def _load_token(self) -> dict:
         token = self.sso.get_token() or read_token_from_file(self.sso.token_cache_path)
@@ -128,7 +148,7 @@ class SomfyProtectWebsocket:
             return False
         try:
             expires_at = float(expires_at)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return False
         return expires_at <= (time.time() + leeway_seconds)
 
@@ -157,17 +177,24 @@ class SomfyProtectWebsocket:
 
     def _on_message_wrapper(self, _ws_app, message):
         """Wrapper to handle async on_message in sync context"""
-        try:
-            # Schedule coroutine on the persistent event loop
-            future = asyncio.run_coroutine_threadsafe(self.on_message(_ws_app, message), self.loop)
-            future.add_done_callback(self._log_message_processing_error)
-        except (RuntimeError, ValueError) as e:
-            LOGGER.error("Error in message wrapper: {}".format(e))
+        with self._close_lock:
+            if self._closing:
+                return
+            coroutine = self.on_message(_ws_app, message)
+            try:
+                future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+            except (RuntimeError, ValueError) as e:
+                coroutine.close()
+                LOGGER.error("Error in message wrapper: {}".format(e))
+                return
+        future.add_done_callback(self._log_message_processing_error)
 
     @staticmethod
     def _log_message_processing_error(future):
         try:
             future.result()
+        except CancelledError:
+            LOGGER.debug("Websocket message processing cancelled during shutdown")
         except (RuntimeError, ValueError) as e:
             LOGGER.error("Error while processing websocket message: {}".format(e))
 
@@ -183,7 +210,11 @@ class SomfyProtectWebsocket:
         )
 
     def close(self):
-        """Close Websocket Connection"""
+        """Close once, even when both the main and WebSocket threads exit."""
+        with self._close_lock:
+            if self._closing:
+                return
+            self._closing = True
         LOGGER.info("WebSocket Close")
 
         self._io_worker_stop.set()
@@ -200,28 +231,29 @@ class SomfyProtectWebsocket:
         if hasattr(self, "webrtc_handler") and self.webrtc_handler:
             try:
                 # Schedule cleanup on the event loop
-                if hasattr(self, "loop") and self.loop and self.loop.is_running():
-                    cleanup_future = asyncio.run_coroutine_threadsafe(self.webrtc_handler.cleanup(), self.loop)
+                if not self.loop.is_closed():
+                    cleanup_future = asyncio.run_coroutine_threadsafe(self._cleanup_webrtc_resources(), self.loop)
                     cleanup_future.result(timeout=2)
             except (RuntimeError, ValueError) as e:
                 LOGGER.error("Error cleaning up WebRTC handler: {}".format(e))
             except TimeoutError:
                 LOGGER.warning("WebRTC cleanup timed out")
 
-        # Stop the event loop
-        if hasattr(self, "loop") and self.loop:
-            try:
-                if self.loop.is_running():
-                    self.loop.call_soon_threadsafe(self.loop.stop)
-                    # Wait for loop thread to finish
-                    if hasattr(self, "loop_thread") and self.loop_thread:
-                        self.loop_thread.join(timeout=2.0)
-                # Close the loop
-                if not self.loop.is_closed():
-                    self.loop.close()
-                LOGGER.info("Event loop closed successfully")
-            except (RuntimeError, ValueError) as e:
-                LOGGER.error("Error closing event loop: {}".format(e))
+        # The owner thread drains cancelled tasks before closing the loop.
+        if not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        self.loop_thread.join(timeout=5)
+        if self.loop_thread.is_alive():
+            LOGGER.warning("WebSocket event loop is still shutting down")
+
+    async def _cleanup_webrtc_resources(self):
+        """Cancel recovery tasks before releasing WebRTC resources."""
+        for task in self._webrtc_reconnect_tasks.values():
+            task.cancel()
+        if self._webrtc_reconnect_tasks:
+            await asyncio.gather(*self._webrtc_reconnect_tasks.values(), return_exceptions=True)
+        self._webrtc_reconnect_tasks.clear()
+        await self.webrtc_handler.cleanup()
 
     def start_webrtc_stream(self, site_id: str, device_id: str, session_id: str | None = None):
         """Start a WebRTC video stream session"""
@@ -235,6 +267,7 @@ class SomfyProtectWebsocket:
             "key": "video.webrtc.start",
             "session_id": session_id,
         }
+        self._requested_webrtc_sessions.add(session_id)
         self.send_websocket_message(message)
         LOGGER.info("Sent video.webrtc.start for device {}, session {}".format(device_id, session_id))
         return session_id
@@ -366,7 +399,46 @@ class SomfyProtectWebsocket:
         """WEBRTC HangUP"""
         LOGGER.info("WEBRTC HangUp: {}".format(message))
         session_id = message.get("session_id")
+        context = self._webrtc_session_context.pop(session_id, None)
+        if session_id not in self._owned_webrtc_sessions:
+            return
+        if context and self._webrtc_current_sessions.get(context[1]) != session_id:
+            LOGGER.info(
+                f"Ignoring stale WebRTC hang-up for session {session_id}; "
+                f"current session is {self._webrtc_current_sessions.get(context[1])}"
+            )
+            return
+        self._owned_webrtc_sessions.discard(session_id)
         await self.webrtc_handler.close_session(session_id)
+        if context and self._webrtc_current_sessions.get(context[1]) == session_id:
+            self._webrtc_current_sessions.pop(context[1], None)
+            self._schedule_webrtc_reconnect(*context)
+        elif context:
+            self._webrtc_reconnect_attempts.pop(context[1], None)
+
+    def _schedule_webrtc_reconnect(self, site_id, device_id):
+        """Schedule one bounded recovery task for a disconnected camera."""
+        task = self._webrtc_reconnect_tasks.get(device_id)
+        if task is None or task.done():
+            task = asyncio.create_task(self._reconnect_webrtc_stream(site_id, device_id))
+            self._webrtc_reconnect_tasks[device_id] = task
+
+    async def _reconnect_webrtc_stream(self, site_id, device_id):
+        """Retry a server-closed WebRTC stream with bounded backoff."""
+        attempt = self._webrtc_reconnect_attempts.get(device_id, 0)
+        if attempt >= 3:
+            self._webrtc_reconnect_attempts.pop(device_id, None)
+            return
+        try:
+            await asyncio.sleep((2, 5, 15)[attempt])
+            if self._closing or device_id in self._webrtc_current_sessions:
+                return
+            session_id = self.start_webrtc_stream(site_id, device_id)
+            self._webrtc_session_context[session_id] = (site_id, device_id)
+            self._webrtc_reconnect_attempts[device_id] = attempt + 1
+        finally:
+            if self._webrtc_reconnect_tasks.get(device_id) is asyncio.current_task():
+                self._webrtc_reconnect_tasks.pop(device_id, None)
 
     def _video_webrtc_keep_alive(self, message):
         """WEBRTC KeepAlive"""
@@ -374,6 +446,8 @@ class SomfyProtectWebsocket:
         site_id = message.get("site_id")
         device_id = message.get("device_id")
         session_id = message.get("session_id")
+        if session_id not in self._owned_webrtc_sessions:
+            return
         if not site_id or not device_id or not session_id:
             LOGGER.warning("Missing keepalive identifiers")
             return
@@ -389,9 +463,30 @@ class SomfyProtectWebsocket:
     def _video_webrtc_session(self, message):
         """WEBRTC Session"""
         LOGGER.info("WEBRTC Session: {}".format(message))
+        session_id = message.get("session_id")
+        request_id = message.get("request_session_id")
+        if (
+            session_id
+            and "request_session_id" in message
+            and (request_id is None or request_id in self._requested_webrtc_sessions)
+        ):
+            self._owned_webrtc_sessions.add(session_id)
+            site_id = message.get("site_id")
+            device_id = message.get("device_id")
+            if site_id and device_id:
+                self._webrtc_session_context[session_id] = (site_id, device_id)
+                self._webrtc_current_sessions[device_id] = session_id
+                self._webrtc_reconnect_attempts.pop(device_id, None)
+                reconnect_task = self._webrtc_reconnect_tasks.pop(device_id, None)
+                if reconnect_task is not None:
+                    reconnect_task.cancel()
+        self._requested_webrtc_sessions.discard(request_id)
 
     async def _video_webrtc_offer(self, message):
         """WEBRTC Offer"""
+        if message.get("session_id") not in self._owned_webrtc_sessions:
+            LOGGER.debug("Ignoring WebRTC offer without an owned session")
+            return
         await self.webrtc_handler.handle_offer(message)
 
     def _video_webrtc_start(self, message):
@@ -402,11 +497,11 @@ class SomfyProtectWebsocket:
 
     def _video_webrtc_answer(self, message):
         """WEBRTC Answer"""
-        LOGGER.info("WEBRTC Answer: {}".format(message))
+        LOGGER.info("WEBRTC Answer for session {}".format(message.get("session_id")))
 
     def _video_webrtc_turn_config(self, message):
         """WEBRTC Turn Config - Store TURN server configuration"""
-        LOGGER.info("WEBRTC Turn Config: {}".format(message))
+        LOGGER.info("WEBRTC Turn Config for session {}".format(message.get("session_id")))
         session_id = message.get("session_id")
         turn_data = message.get("turn")
         self.webrtc_handler.store_turn_config(session_id, turn_data)
@@ -414,6 +509,8 @@ class SomfyProtectWebsocket:
     async def _video_webrtc_candidate(self, message):
         """WEBRTC Candidate - Add remote ICE candidate from camera"""
         session_id = message.get("session_id")
+        if session_id not in self._owned_webrtc_sessions:
+            return
         candidate_data = message.get("candidate")
         await self.webrtc_handler.add_remote_candidate(session_id, candidate_data)
 
@@ -686,7 +783,7 @@ class SomfyProtectWebsocket:
 
     def _default_message(self, message):
         """Default Message"""
-        LOGGER.info("[default] Read Message {}".format(message))
+        LOGGER.info("Received event {} for device {}".format(message.get("key"), message.get("device_id")))
         mqtt_config = self.mqtt_config or {}
         topic_suffix = message.get("key")
         if not topic_suffix:
@@ -878,6 +975,6 @@ class SomfyProtectWebsocket:
         """Send a message via the WebSocket connection"""
         if self._websocket and self._websocket.sock and self._websocket.sock.connected:
             self._websocket.send(json.dumps(message))
-            LOGGER.debug("Sent on Websocket: {}".format(message))
+            LOGGER.debug("Sent WebSocket message: {}".format(message.get("key", "ack")))
         else:
-            LOGGER.warning("WebSocket is not connected. Unable to send message: {}".format(message))
+            LOGGER.warning("WebSocket is not connected. Unable to send message: {}".format(message.get("key", "ack")))
