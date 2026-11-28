@@ -1,7 +1,6 @@
 """WebRTC Handler for Somfy Protect Cameras"""
 
 import asyncio
-import importlib
 import json
 import logging
 import math
@@ -21,6 +20,7 @@ from typing import Optional
 import av
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
+from aiortc.sdp import candidate_from_sdp
 from business.mqtt import publish_snapshot_bytes
 from PIL import ImageDraw, ImageFont
 
@@ -77,21 +77,24 @@ class HLSHandler(BaseHTTPRequestHandler):
             return
         segments = handler.hls_segments[device_id]
         if filename == "playlist.m3u8":
+            playlist = segments.get("playlist", b"")
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(playlist)))
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-cache, no-store")
             self.end_headers()
-            playlist = segments.get("playlist", b"")
             self.wfile.write(playlist)
             return
         if filename.endswith(".ts"):
-            if filename in segments:
+            segment = segments.get(filename)
+            if segment is not None:
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Content-Length", str(len(segment)))
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
-                self.wfile.write(segments[filename])
+                self.wfile.write(segment)
             else:
                 self.send_error(404)
             return
@@ -183,6 +186,10 @@ class WebRTCHandler:
         self.send_websocket = send_websocket_callback
         self.streaming_config = streaming_config
         self.peer_connections = {}
+        self.device_sessions = {}
+        self._offer_locks = {}
+        self._offer_tasks = {}
+        self._pending_candidates = {}
         self.turn_configs = {}
         # A TURN credential is issued for the site and carries its own expiry, not for a
         # single session: the server sends one only occasionally, under whichever session
@@ -214,7 +221,7 @@ class WebRTCHandler:
             return False
         try:
             return datetime.strptime(expires_at, TURN_EXPIRY_FORMAT) > datetime.utcnow()
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return False
 
     def turn_config_for(self, session_id):
@@ -243,14 +250,41 @@ class WebRTCHandler:
                 )
             )
 
-    async def handle_offer(self, message):
+    async def handle_offer(self, message: dict) -> None:
+        """Negotiate offers in arrival order for each camera.
+
+        Args:
+            message (dict): WebSocket offer containing a device ID and SDP.
+        """
+        device_id = message.get("device_id")
+        if not isinstance(device_id, str) or not device_id:
+            raise ValueError("Missing WebRTC device identifier")
+        session_id = message.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("Missing WebRTC session identifier")
+        if session_id in self._offer_tasks:
+            return
+        self._offer_tasks[session_id] = asyncio.current_task()
+        self._pending_candidates[session_id] = []
+        lock = self._offer_locks.setdefault(device_id, asyncio.Lock())
+        try:
+            async with lock:
+                await self._handle_offer(message)
+        except asyncio.CancelledError, OSError, ValueError, RuntimeError:
+            await self.close_session(session_id)
+            raise
+        finally:
+            self._offer_tasks.pop(session_id, None)
+            self._pending_candidates.pop(session_id, None)
+
+    async def _handle_offer(self, message):
         """
         Handle incoming WebRTC offer from camera
 
         Args:
             message: WebSocket message containing the offer
         """
-        LOGGER.info("WEBRTC Offer: {}".format(message))
+        LOGGER.info("WEBRTC Offer for session {}".format(message.get("session_id")))
 
         device_id = message.get("device_id")
         site_id = message.get("site_id")
@@ -263,6 +297,14 @@ class WebRTCHandler:
         sdp = offer_data_json.get("sdp")
         offer_type = offer_data_json.get("type")
 
+        if not all(isinstance(value, str) and value for value in (device_id, site_id, session_id, sdp)):
+            raise ValueError("Missing WebRTC offer identifiers or SDP")
+        if offer_type != "offer":
+            raise ValueError("Expected a WebRTC offer")
+        previous_session = self.device_sessions.get(device_id)
+        if previous_session:
+            await self.close_session(previous_session)
+        await self._reset_hls_muxer(device_id)
         # Try to fix H264 decoding issues by forcing a common profile-level-id
         new_sdp_lines = []
         for line in sdp.splitlines():
@@ -296,6 +338,7 @@ class WebRTCHandler:
         # Create peer connection
         pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
         self.peer_connections[session_id] = pc
+        self.device_sessions[device_id] = session_id
 
         # Setup event handlers
         self._setup_event_handlers(pc, session_id, site_id, device_id)
@@ -303,6 +346,8 @@ class WebRTCHandler:
         # Set remote description
         offer = RTCSessionDescription(sdp=sdp, type=offer_type)
         await pc.setRemoteDescription(offer)
+        for candidate in self._pending_candidates.pop(session_id, []):
+            await self.add_remote_candidate(session_id, candidate)
 
         # Add audio track - silence for MQTT, nothing for go2rtc (let it auto-negotiate)
         if self.streaming_config != "go2rtc":
@@ -334,9 +379,7 @@ class WebRTCHandler:
             LOGGER.info("ICE connection state is {}".format(pc.iceConnectionState))
             if pc.iceConnectionState == "failed":
                 LOGGER.error("ICE connection failed")
-                if session_id in self.peer_connections:
-                    del self.peer_connections[session_id]
-                await pc.close()
+                await self.close_session(session_id)
             elif pc.iceConnectionState == "connected":
                 LOGGER.info("ICE connection established successfully!")
 
@@ -351,7 +394,7 @@ class WebRTCHandler:
                 LOGGER.info("WebRTC connection established")
             elif pc.connectionState == "failed":
                 LOGGER.error("WebRTC connection failed")
-                await pc.close()
+                await self.close_session(session_id)
 
         @pc.on("icecandidate")
         async def on_icecandidate(candidate):
@@ -363,6 +406,8 @@ class WebRTCHandler:
 
         @pc.on("track")
         async def on_track(track):
+            if self.device_sessions.get(device_id) != session_id:
+                return
             LOGGER.info("[TRACK] Received {} track (id={})".format(track.kind, track.id))
             if track.kind == "video":
                 if self.streaming_config == "mqtt":
@@ -438,6 +483,7 @@ class WebRTCHandler:
                     # Store video track and start reading
                     self.hls_muxers[device_id]["video_track"] = track
                     task = asyncio.create_task(self._read_video_frames(device_id, track))
+                    self.hls_muxers[device_id]["tasks"].add(task)
                     self.active_tasks.add(task)
                     task.add_done_callback(self.active_tasks.discard)
 
@@ -460,6 +506,7 @@ class WebRTCHandler:
                     # Store audio track and start reading
                     self.hls_muxers[device_id]["audio_track"] = track
                     task = asyncio.create_task(self._read_audio_frames(device_id, track))
+                    self.hls_muxers[device_id]["tasks"].add(task)
                     self.active_tasks.add(task)
                     task.add_done_callback(self.active_tasks.discard)
                 else:
@@ -515,9 +562,6 @@ class WebRTCHandler:
         clean_answer_sdp = "\r\n".join(answer_sdp_no_candidates)
         candidates_stripped = answer_sdp.count("a=candidate:")
         LOGGER.info("Stripped {} candidates from answer SDP".format(candidates_stripped))
-
-        # Log SDP for debugging
-        LOGGER.info("Full clean answer SDP:\n{}".format(clean_answer_sdp))
 
         if "a=setup:" in clean_answer_sdp:
             setup_line = [line for line in answer_sdp_no_candidates if "a=setup:" in line]
@@ -590,29 +634,36 @@ class WebRTCHandler:
             session_id: WebRTC session ID
             candidate_data: Candidate data from WebSocket message
         """
-        if not session_id or not candidate_data:
+        if not session_id:
             LOGGER.warning("Missing session_id or candidate data")
             return
 
+        if session_id in self._pending_candidates:
+            self._pending_candidates[session_id].append(candidate_data)
+            return
         pc = self.peer_connections.get(session_id)
         if not pc:
             LOGGER.warning("No peer connection found for session {}".format(session_id))
             return
 
         try:
-            candidate_sdp = candidate_data.get("sdp")
-            if not candidate_sdp:
-                LOGGER.warning("Missing candidate sdp for session {}".format(session_id))
+            if candidate_data is None:
+                await pc.addIceCandidate(None)
                 return
-            rtc_transport = importlib.import_module("aiortc.rtcicetransport")
-            candidate_factory = getattr(rtc_transport, "candidate_from_sdp")
-            candidate = candidate_factory(candidate_sdp)
+            if not isinstance(candidate_data, dict):
+                raise ValueError("Candidate must be an object or null")
+            candidate_sdp = candidate_data.get("sdp")
+            if candidate_sdp == "":
+                await pc.addIceCandidate(None)
+                return
+            if not isinstance(candidate_sdp, str):
+                raise ValueError("Missing candidate SDP")
+            candidate = candidate_from_sdp(candidate_sdp.removeprefix("candidate:"))
             candidate.sdpMid = candidate_data.get("sdpMid")
             candidate.sdpMLineIndex = candidate_data.get("sdpMLineIndex")
             await pc.addIceCandidate(candidate)
-            LOGGER.info("Added remote ICE candidate: {}...".format(candidate_data.get("sdp", "")[:60]))
-        except (ValueError, RuntimeError) as e:
-            LOGGER.error("Failed to add remote ICE candidate: {}".format(e))
+        except (AssertionError, TypeError, ValueError, RuntimeError) as e:
+            LOGGER.error(f"Failed to add remote ICE candidate: {e}")
 
     async def close_session(self, session_id):
         """
@@ -621,16 +672,20 @@ class WebRTCHandler:
         Args:
             session_id: WebRTC session ID
         """
-        if session_id and session_id in self.peer_connections:
-            try:
-                pc = self.peer_connections[session_id]
-                await pc.close()
-                del self.peer_connections[session_id]
-                if session_id in self.turn_configs:
-                    del self.turn_configs[session_id]
-                LOGGER.info("Closed and removed peer connection for session {}".format(session_id))
-            except (ValueError, RuntimeError) as e:
-                LOGGER.error("Error closing peer connection: {}".format(e))
+        offer_task = self._offer_tasks.pop(session_id, None)
+        if offer_task is not None and offer_task is not asyncio.current_task():
+            offer_task.cancel()
+            await asyncio.gather(offer_task, return_exceptions=True)
+        self._pending_candidates.pop(session_id, None)
+        pc = self.peer_connections.pop(session_id, None)
+        self.turn_configs.pop(session_id, None)
+        for device_id, current_session in list(self.device_sessions.items()):
+            if current_session == session_id:
+                self.device_sessions.pop(device_id, None)
+                await self._reset_hls_muxer(device_id)
+        if pc is not None:
+            await pc.close()
+            LOGGER.info(f"Closed and removed peer connection for session {session_id}")
 
     async def cleanup(self):
         """
@@ -638,6 +693,10 @@ class WebRTCHandler:
         Should be called when shutting down the handler.
         """
         LOGGER.info("Starting WebRTC handler cleanup...")
+        offer_tasks = list(self._offer_tasks.values())
+        for task in offer_tasks:
+            task.cancel()
+        await asyncio.gather(*offer_tasks, return_exceptions=True)
 
         # Cancel all active tasks
         if hasattr(self, "active_tasks") and self.active_tasks:
@@ -740,10 +799,39 @@ class WebRTCHandler:
                 "HLS HTTP server started on http://{}:{}/<device_id>/playlist.m3u8".format(self.hls_host, self.hls_port)
             )
 
+    async def _reset_hls_muxer(self, device_id: str) -> None:
+        """Stop device tasks and release their temporary HLS files.
+
+        hls_segments is intentionally left intact so the HTTP server can
+        still serve any in-flight playlist or segment requests until the
+        next session overwrites it via _init_hls_muxer.
+        """
+        muxer = self.hls_muxers.pop(device_id, None)
+        if muxer is None:
+            return
+        for task in muxer["tasks"]:
+            task.cancel()
+        await asyncio.gather(*muxer["tasks"], return_exceptions=True)
+        container = muxer.get("container")
+        if container is not None:
+            try:
+                container.close()
+            except (OSError, RuntimeError, ValueError) as e:
+                LOGGER.warning(f"Unable to close HLS container for {device_id}: {e}")
+        try:
+            shutil.rmtree(muxer["temp_dir"])
+        except OSError as e:
+            LOGGER.warning(f"Unable to remove HLS files for {device_id}: {e}")
+
     def _init_hls_muxer(self, device_id):
         """Initialize HLS muxer for a device"""
         # Create temporary directory for HLS segments
         temp_dir = tempfile.mkdtemp(prefix=f"hls_{device_id}_")
+        # Overwrite any stale segments from a previous session immediately
+        # so the HTTP server does not serve old data for the new session.
+        self.hls_segments[device_id] = {
+            "playlist": b"",
+        }
 
         self.hls_muxers[device_id] = {
             "temp_dir": temp_dir,
@@ -765,17 +853,15 @@ class WebRTCHandler:
             "audio_ready": False,
             "audio_failed": False,
             "stopped": False,
+            "tasks": set(),
             "no_frame_retries": 0,
             "segments": [],
             "segment_durations": {},
         }
 
-        self.hls_segments[device_id] = {
-            "playlist": b"",
-        }
-
         # Start the muxer task
         task = asyncio.create_task(self._hls_muxer_task(device_id))
+        self.hls_muxers[device_id]["tasks"].add(task)
         self.active_tasks.add(task)
         task.add_done_callback(self.active_tasks.discard)
 
@@ -835,7 +921,8 @@ class WebRTCHandler:
                         first_frame = False
 
                     muxer = self.hls_muxers.get(device_id)
-                    if muxer:
+                    # Audio received before the first decoded video frame predates the HLS timeline.
+                    if muxer and muxer["video_ready"]:
                         try:
                             muxer["audio_queue"].put_nowait(frame)
                             muxer["audio_ready"] = True
@@ -843,9 +930,11 @@ class WebRTCHandler:
                             pass  # Drop frame silently if queue is full
 
                 except asyncio.TimeoutError:
-                    error_count += 1
-                    if error_count == 1:
-                        LOGGER.warning("[AUDIO] No audio frames from camera for device {}".format(device_id))
+                    muxer = self.hls_muxers.get(device_id)
+                    if muxer and muxer["video_ready"]:
+                        error_count += 1
+                        if error_count == 1:
+                            LOGGER.warning("[AUDIO] No audio frames from camera for device {}".format(device_id))
                     await asyncio.sleep(0.5)
 
                 except (MediaStreamError, OSError, RuntimeError, ValueError) as frame_error:
@@ -943,7 +1032,7 @@ class WebRTCHandler:
                 # Try to get frames from queues
                 video_frame = None
                 video_received_at = None
-                audio_frame = None
+                audio_frames = []
 
                 try:
                     video_item = muxer["video_queue"].get_nowait()
@@ -955,22 +1044,25 @@ class WebRTCHandler:
                 except asyncio.QueueEmpty:
                     pass
 
-                try:
-                    audio_frame = muxer["audio_queue"].get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
+                while True:
+                    try:
+                        audio_frames.append(muxer["audio_queue"].get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
 
                 # Process frames
                 if video_frame and muxer["video_stream"]:
                     try:
                         if video_received_at:
-                            video_frame = _overlay_timestamp(video_frame, video_received_at)
+                            video_frame = await asyncio.to_thread(_overlay_timestamp, video_frame, video_received_at)
                         # Wall-clock PTS: use actual elapsed time since first frame
                         if muxer.get("video_first_time") is None:
                             muxer["video_first_time"] = time.monotonic()
                             muxer["video_pts"] = 0
                         elapsed = time.monotonic() - muxer["video_first_time"]
                         video_frame.pts = int(elapsed * 90000)
+                        # The timestamp overlay creates a frame without a time base.
+                        video_frame.time_base = Fraction(1, 90000)
                         muxer["video_pts"] = video_frame.pts
                         for packet in muxer["video_stream"].encode(video_frame):
                             muxer["container"].mux(packet)
@@ -978,36 +1070,37 @@ class WebRTCHandler:
                     except (OSError, RuntimeError, ValueError) as e:
                         LOGGER.warning("Error encoding video: {}".format(e))
 
-                if audio_frame and muxer.get("audio_failed"):
-                    # Drop audio frames silently if audio setup failed
-                    continue
+                # Audio arrives more often than video, so drain every queued frame.
+                for audio_frame in audio_frames:
+                    if muxer.get("audio_failed"):
+                        continue
 
-                if audio_frame and muxer["audio_stream"]:
-                    try:
-                        # Reformat audio if needed
-                        if audio_frame.format.name != "s16":
-                            LOGGER.debug("[AUDIO] Reformatting from {} to s16".format(audio_frame.format.name))
-                            audio_frame = audio_frame.reformat(format="s16")
+                    if muxer["audio_stream"]:
+                        try:
+                            # Reformat audio if needed
+                            if audio_frame.format.name != "s16":
+                                LOGGER.debug("[AUDIO] Reformatting from {} to s16".format(audio_frame.format.name))
+                                audio_frame = audio_frame.reformat(format="s16")
 
-                        audio_frame.pts = muxer.get("audio_pts", 0)
-                        muxer["audio_pts"] = audio_frame.pts + (audio_frame.samples or 0)
+                            audio_frame.pts = muxer.get("audio_pts", 0)
+                            muxer["audio_pts"] = audio_frame.pts + (audio_frame.samples or 0)
 
-                        packets = list(muxer["audio_stream"].encode(audio_frame))
-                        if packets:
-                            for packet in packets:
-                                muxer["container"].mux(packet)
-                            LOGGER.debug("[AUDIO] Encoded frame into {} packets".format(len(packets)))
-                        else:
-                            LOGGER.debug("[AUDIO] No packets produced")
-                    except (OSError, RuntimeError, ValueError) as e:
-                        LOGGER.error("[AUDIO] Encoding error: {}".format(e), exc_info=True)
-                elif audio_frame and not muxer["audio_stream"]:
-                    audio_no_stream_warns += 1
-                    if audio_no_stream_warns == 1 or audio_no_stream_warns % 200 == 0:
-                        LOGGER.warning("[AUDIO] Frame available but no audio stream created yet")
+                            packets = list(muxer["audio_stream"].encode(audio_frame))
+                            if packets:
+                                for packet in packets:
+                                    muxer["container"].mux(packet)
+                                LOGGER.debug("[AUDIO] Encoded frame into {} packets".format(len(packets)))
+                            else:
+                                LOGGER.debug("[AUDIO] No packets produced")
+                        except (OSError, RuntimeError, ValueError) as e:
+                            LOGGER.error("[AUDIO] Encoding error: {}".format(e), exc_info=True)
+                    else:
+                        audio_no_stream_warns += 1
+                        if audio_no_stream_warns == 1 or audio_no_stream_warns % 200 == 0:
+                            LOGGER.warning("[AUDIO] Frame available but no audio stream created yet")
 
                 # Small sleep to prevent CPU spinning
-                if not video_frame and not audio_frame:
+                if not video_frame and not audio_frames:
                     await asyncio.sleep(0.001)
 
         except (OSError, RuntimeError, ValueError) as e:
@@ -1046,6 +1139,7 @@ class WebRTCHandler:
 
                 if not video_frame:
                     LOGGER.warning("Video ready but no frame available to start segment; retrying later")
+                    container.close()
                     muxer["no_frame_retries"] += 1
                     muxer["container"] = None
                     await asyncio.sleep(min(0.5, 0.05 * muxer["no_frame_retries"]))
@@ -1072,6 +1166,7 @@ class WebRTCHandler:
                 video_stream.height = height
                 video_stream.pix_fmt = "yuv420p"
                 video_stream.time_base = Fraction(1, 90000)
+                video_stream.codec_context.time_base = Fraction(1, 90000)
                 video_stream.options = {
                     "preset": "ultrafast",
                     "tune": "zerolatency",
@@ -1096,7 +1191,7 @@ class WebRTCHandler:
                 LOGGER.warning("Error adding video stream: {}".format(e))
                 try:
                     container.close()
-                except (OSError, RuntimeError):
+                except OSError, RuntimeError:
                     pass
                 muxer["container"] = None
                 return
@@ -1129,7 +1224,7 @@ class WebRTCHandler:
                         audio_stream.layout = "mono" if num_channels == 1 else "stereo"
                         audio_stream.time_base = Fraction(1, sample_rate)
                         muxer["audio_stream"] = audio_stream
-                    except (OSError, RuntimeError, ValueError):
+                    except OSError, RuntimeError, ValueError:
                         # Fallback to MP3 if AAC fails
                         try:
                             audio_stream = container.add_stream("libmp3lame", rate=sample_rate)

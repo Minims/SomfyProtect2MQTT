@@ -1,0 +1,23 @@
+name: Python tests
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.10
+      - run: uv sync --locked
+      - run: uv run --locked python -m pytest -q
+      - name: Verify exported requirements
+        run: |
+          uv export --locked --no-hashes --no-dev --output-file /tmp/common.txt
+          uv export --locked --no-hashes --only-group dev --output-file /tmp/dev.txt
+          status=0
+          diff -u <(tail -n +3 somfyProtect2Mqtt/requirements/common.txt) <(tail -n +3 /tmp/common.txt) || status=$?
+          diff -u <(tail -n +3 somfyProtect2Mqtt/requirements/dev.txt) <(tail -n +3 /tmp/dev.txt) || status=$?
+          exit "$status"
