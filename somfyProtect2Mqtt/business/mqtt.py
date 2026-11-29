@@ -230,7 +230,13 @@ def _handle_action(text_payload, context: MqttContext) -> bool:
         if text_payload == "stream_stop":
             device = context.api.get_device(site_id=site_id, device_id=device_id)
             if device.video_backend == "webrtc":
-                LOGGER.info("Ignoring stream_stop for WebRTC backend on device {}".format(device_id))
+                ws_client = getattr(context.mqtt_client, "websocket_client", None)
+                if ws_client:
+                    ws_client.stop_webrtc_stream(site_id, device_id)
+                else:
+                    LOGGER.warning(
+                        "No websocket client available to stop WebRTC stream for device {}".format(device_id)
+                    )
                 return True
         action_device = context.api.action_device(
             site_id=site_id,

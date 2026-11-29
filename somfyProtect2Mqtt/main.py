@@ -19,7 +19,7 @@ from somfy_protect.websocket import SomfyProtectWebsocket
 from somfy_protect_2_mqtt import SomfyProtect2Mqtt
 from utils import read_config_file, setup_logger
 
-VERSION = "2026.11.6"
+VERSION = "2026.11.7"
 LOGGER = logging.getLogger(__name__)
 
 # Global flag for shutdown
@@ -66,6 +66,7 @@ def somfy_protect_wss_loop(sso, debug, config, mqtt_client, api, ws_state):
     websocket_client = None
     try:
         websocket_client = SomfyProtectWebsocket(sso=sso, debug=debug, config=config, mqtt_client=mqtt_client, api=api)
+        mqtt_client.websocket_client = websocket_client
         ws_state["instance"] = websocket_client
         websocket_client.run_forever()
     except (OSError, RuntimeError) as e:

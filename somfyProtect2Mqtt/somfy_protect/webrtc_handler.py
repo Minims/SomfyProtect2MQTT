@@ -305,14 +305,15 @@ class WebRTCHandler:
         if previous_session:
             await self.close_session(previous_session)
         await self._reset_hls_muxer(device_id)
-        # Try to fix H264 decoding issues by forcing a common profile-level-id
+        # Ensure H264 fmtp lines have a profile-level-id; keep the camera's own if present
         new_sdp_lines = []
         for line in sdp.splitlines():
             if line.startswith("a=fmtp:") and "H264" in line:
-                LOGGER.info("Original H264 fmtp line: {}".format(line))
-                # Force a common profile-level-id
-                line = re.sub(r"profile-level-id=[^;]+", "profile-level-id=42e01f", line)
-                LOGGER.info("Modified H264 fmtp line: {}".format(line))
+                LOGGER.info("H264 fmtp line: {}".format(line))
+                if "profile-level-id" not in line:
+                    # Only add a default when the camera omits it entirely
+                    line = line.rstrip() + ";profile-level-id=42e01f"
+                    LOGGER.info("Added default profile-level-id: {}".format(line))
             new_sdp_lines.append(line)
         sdp = "\r\n".join(new_sdp_lines)
 
