@@ -142,5 +142,8 @@ class SomfyProtect2Mqtt:
             if shutdown_event and shutdown_event.is_set():
                 LOGGER.info("Shutdown event set, exiting main loop")
                 break
-            schedule.run_pending()
+            try:
+                schedule.run_pending()
+            except Exception as e:
+                LOGGER.error(f"Scheduled job failed: {e}", exc_info=True)
             sleep(1)

@@ -76,7 +76,7 @@ def _load_processed_media_index() -> None:
         try:
             with open(MEDIA_INDEX_PATH, "r", encoding="utf8") as index_file:
                 entries = json.load(index_file)
-        except (IOError, ValueError):
+        except IOError, ValueError:
             entries = {}
 
         if isinstance(entries, dict):
@@ -677,76 +677,80 @@ def update_devices_status(
         try:
             my_devices = api.get_devices(site_id=site_id)
             for device in my_devices:
-                device_type = device.device_definition.get("type", "")
-                if "camera" in device_type or "allinone" in device_type or "videophone" in device_type:
-                    video_backend = device.video_backend
-                    mqtt_publish(
-                        mqtt_client=mqtt_client,
-                        topic=(
-                            f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/"
-                            f"{site_id}/{device.id}/video_backend"
-                        ),
-                        payload={"video_backend": video_backend},
-                        retain=True,
-                    )
+                try:
+                    device_type = device.device_definition.get("type", "")
+                    if "camera" in device_type or "allinone" in device_type or "videophone" in device_type:
+                        video_backend = device.video_backend
+                        mqtt_publish(
+                            mqtt_client=mqtt_client,
+                            topic=(
+                                f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/"
+                                f"{site_id}/{device.id}/video_backend"
+                            ),
+                            payload={"video_backend": video_backend},
+                            retain=True,
+                        )
 
-                if "videophone" in device_type:
-                    events = api.get_device_events(site_id=site_id, device_id=device.id)
-                    if events:
-                        for event in events:
-                            event_id = event.get("event_id") or "unknown"
-                            occurred_at = event.get("occurred_at") or "unknown"
-                            clip_url = event.get("clip_cloudfront_url")
-                            if clip_url:
-                                LOGGER.info("Found a video: {}".format(clip_url))
-                                write_to_media_folder(
-                                    url=clip_url,
-                                    site_id=site_id,
-                                    device_id=device.id,
-                                    label=device.device_definition.get("label") or device.id,
-                                    event_id=event_id,
-                                    occurred_at=occurred_at,
-                                    media_type="video",
-                                    mqtt_client=mqtt_client,
-                                    mqtt_config=mqtt_config,
-                                    dedupe_key=build_media_dedupe_key(
-                                        media_type="video",
-                                        site_id=site_id,
-                                        device_id=device.id,
+                    if "videophone" in device_type:
+                        events = api.get_device_events(site_id=site_id, device_id=device.id)
+                        if events:
+                            for event in events:
+                                event_id = event.get("event_id") or "unknown"
+                                occurred_at = event.get("occurred_at") or "unknown"
+                                clip_url = event.get("clip_cloudfront_url")
+                                if clip_url:
+                                    LOGGER.info("Found a video: {}".format(clip_url))
+                                    write_to_media_folder(
                                         url=clip_url,
-                                        event_id=event_id,
-                                        occurred_at=occurred_at,
-                                    ),
-                                )
-                            snapshot_url = event.get("snapshot_cloudfront_url")
-                            if snapshot_url:
-                                LOGGER.info("Found a snapshot {}".format(snapshot_url))
-                                write_to_media_folder(
-                                    url=snapshot_url,
-                                    site_id=site_id,
-                                    device_id=device.id,
-                                    label=device.device_definition.get("label") or device.id,
-                                    event_id=event_id,
-                                    occurred_at=occurred_at,
-                                    media_type="snapshot",
-                                    mqtt_client=mqtt_client,
-                                    mqtt_config=mqtt_config,
-                                    send_to_mqtt=True,
-                                    dedupe_key=build_media_dedupe_key(
-                                        media_type="snapshot",
                                         site_id=site_id,
                                         device_id=device.id,
-                                        url=snapshot_url,
+                                        label=device.device_definition.get("label") or device.id,
                                         event_id=event_id,
                                         occurred_at=occurred_at,
-                                    ),
-                                )
+                                        media_type="video",
+                                        mqtt_client=mqtt_client,
+                                        mqtt_config=mqtt_config,
+                                        dedupe_key=build_media_dedupe_key(
+                                            media_type="video",
+                                            site_id=site_id,
+                                            device_id=device.id,
+                                            url=clip_url,
+                                            event_id=event_id,
+                                            occurred_at=occurred_at,
+                                        ),
+                                    )
+                                snapshot_url = event.get("snapshot_cloudfront_url")
+                                if snapshot_url:
+                                    LOGGER.info("Found a snapshot {}".format(snapshot_url))
+                                    write_to_media_folder(
+                                        url=snapshot_url,
+                                        site_id=site_id,
+                                        device_id=device.id,
+                                        label=device.device_definition.get("label") or device.id,
+                                        event_id=event_id,
+                                        occurred_at=occurred_at,
+                                        media_type="snapshot",
+                                        mqtt_client=mqtt_client,
+                                        mqtt_config=mqtt_config,
+                                        send_to_mqtt=True,
+                                        dedupe_key=build_media_dedupe_key(
+                                            media_type="snapshot",
+                                            site_id=site_id,
+                                            device_id=device.id,
+                                            url=snapshot_url,
+                                            event_id=event_id,
+                                            occurred_at=occurred_at,
+                                        ),
+                                    )
 
-                settings = device.settings.get("global") or {}
-                user_id = settings.get("user_id")
-                if user_id:
-                    DEVICE_TAG[user_id] = device.id
-                publish_device_state(mqtt_client, mqtt_config, site_id, device)
+                    settings = device.settings.get("global") or {}
+                    user_id = settings.get("user_id")
+                    if user_id:
+                        DEVICE_TAG[user_id] = device.id
+                    publish_device_state(mqtt_client, mqtt_config, site_id, device)
+                except Exception as e:
+                    LOGGER.warning(f"Error processing device {device.id}: {e}")
+                    continue
         except (requests.exceptions.RequestException, KeyError, ValueError) as e:
             LOGGER.warning("Error while refreshing devices: {}".format(e))
             continue
