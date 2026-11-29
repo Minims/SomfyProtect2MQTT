@@ -272,6 +272,20 @@ class SomfyProtectWebsocket:
         LOGGER.info("Sent video.webrtc.start for device {}, session {}".format(device_id, session_id))
         return session_id
 
+    def stop_webrtc_stream(self, site_id: str, device_id: str):
+        """Stop a WebRTC video stream and cancel reconnect for a device."""
+        session_id = self._webrtc_current_sessions.pop(device_id, None)
+        if session_id:
+            self._owned_webrtc_sessions.discard(session_id)
+            self._webrtc_session_context.pop(session_id, None)
+            asyncio.run_coroutine_threadsafe(self.webrtc_handler.close_session(session_id), self.loop)
+            LOGGER.info(f"Stopped WebRTC stream for device {device_id}, session {session_id}")
+        # Cancel any pending reconnect
+        self._webrtc_reconnect_attempts.pop(device_id, None)
+        task = self._webrtc_reconnect_tasks.pop(device_id, None)
+        if task and not task.done():
+            task.cancel()
+
     def _on_ping(self, _ws_app, message):
         """Handle Ping Message"""
         LOGGER.debug("Ping Message: {}".format(message))
