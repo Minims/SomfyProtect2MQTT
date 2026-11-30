@@ -657,11 +657,11 @@ wheels = [
 
 [[package]]
 name = "python-ffmpeg-video-streaming"
-version = "0.1.16"
+version = "0.1.17"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/aa/c9/a8c70e927d7f86b4934fdf8f079116cce99a74e0bf7fbd65afdf2ab2656d/python_ffmpeg_video_streaming-0.1.16.tar.gz", hash = "sha256:fc4ab939e9008bfe1b92829e0bd2ecd734d2e943141303f9133c07cd391beb1c", size = 19350, upload-time = "2024-04-21T23:09:07.902Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/67/b5/7ed38fc1996542193c3de658a99ed0f64bce5a3e70a891ff348f8d90c70f/python_ffmpeg_video_streaming-0.1.17.tar.gz", hash = "sha256:03faa72aa34b4e3dd5de4f702043117c87ed8d9ce8f71a790dbdbc3a9be05ee3", size = 20080, upload-time = "2026-11-24T23:22:05.863Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/95/1d/4a03cc2dd8886c0305822446ae52d772acbe8ff8dcc262d3704df3c1f55e/python_ffmpeg_video_streaming-0.1.16-py3-none-any.whl", hash = "sha256:5afd95f10dcf397ebf3552191c8618e8c5ae904ea57292a98b0f4b6bd53f1360", size = 22635, upload-time = "2024-04-21T23:09:05.56Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/bc/2c956a2f98738cd1d8bf801e0343b745a6940871a1f0af28bb0e81fde9b9/python_ffmpeg_video_streaming-0.1.17-py3-none-any.whl", hash = "sha256:c052e36f79e160e5b30c20b8ed2d61a2785af78c6de59aca920cf083173b902a", size = 23918, upload-time = "2026-11-24T23:22:04.542Z" },
 ]
 
 [[package]]
@@ -799,7 +799,7 @@ requires-dist = [
     { name = "oauthlib", specifier = "==4.0.1" },
     { name = "paho-mqtt", specifier = "==2.2.0" },
     { name = "pillow", specifier = "==13.0.0" },
-    { name = "python-ffmpeg-video-streaming", specifier = "==0.1.16" },
+    { name = "python-ffmpeg-video-streaming", specifier = "==0.1.17" },
     { name = "pytz", specifier = "==2026.6" },
     { name = "pyyaml", specifier = "==6.0.3" },
     { name = "requests-oauthlib", specifier = "==2.0.0" },

@@ -10,7 +10,7 @@ dependencies = [
     "oauthlib==4.0.1",
     "paho-mqtt==2.2.0",
     "pillow==13.0.0",
-    "python-ffmpeg-video-streaming==0.1.16",
+    "python-ffmpeg-video-streaming==0.1.17",
     "pytz==2026.6",
     "pyyaml==6.0.3",
     "requests-oauthlib==2.0.0",
