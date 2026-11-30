@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "aenum==3.1.17",
-    "aiortc==1.16.0",
+    "aiortc==1.17.0",
     "oauthlib==4.0.1",
     "paho-mqtt==2.2.0",
     "pillow==13.0.0",
