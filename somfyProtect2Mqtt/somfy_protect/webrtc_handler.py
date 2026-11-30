@@ -78,6 +78,13 @@ class HLSHandler(BaseHTTPRequestHandler):
         segments = handler.hls_segments[device_id]
         if filename == "playlist.m3u8":
             playlist = segments.get("playlist", b"")
+            if not playlist:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.send_header("Retry-After", "1")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl")
             self.send_header("Content-Length", str(len(playlist)))
@@ -306,9 +313,15 @@ class WebRTCHandler:
             await self.close_session(previous_session)
         await self._reset_hls_muxer(device_id)
         # Ensure H264 fmtp lines have a profile-level-id; keep the camera's own if present
+        h264_pts = set()
+        for line in sdp.splitlines():
+            if line.startswith("a=rtpmap:"):
+                parts = line.split(":", 1)[1].split(" ", 1)
+                if len(parts) == 2 and parts[1].startswith("H264/"):
+                    h264_pts.add(parts[0])
         new_sdp_lines = []
         for line in sdp.splitlines():
-            if line.startswith("a=fmtp:") and "H264" in line:
+            if line.startswith("a=fmtp:") and line.split(":", 1)[1].split(" ", 1)[0] in h264_pts:
                 LOGGER.info("H264 fmtp line: {}".format(line))
                 if "profile-level-id" not in line:
                     # Only add a default when the camera omits it entirely
@@ -393,6 +406,12 @@ class WebRTCHandler:
             LOGGER.info("Connection state is {}".format(pc.connectionState))
             if pc.connectionState == "connected":
                 LOGGER.info("WebRTC connection established")
+                for transceiver in pc.transceivers:
+                    if transceiver.kind == "video" and transceiver.receiver.track is not None:
+                        try:
+                            await transceiver.receiver._send_pli(transceiver.receiver.track.ssrc)
+                        except Exception as e:
+                            LOGGER.debug("Initial PLI send skipped: {}".format(e))
             elif pc.connectionState == "failed":
                 LOGGER.error("WebRTC connection failed")
                 await self.close_session(session_id)
@@ -843,6 +862,8 @@ class WebRTCHandler:
             "container": None,
             "video_stream": None,
             "audio_stream": None,
+            "video_info": None,
+            "audio_info": None,
             "segment_index": 0,
             "segment_start_time": None,
             "current_segment_path": None,
@@ -885,6 +906,8 @@ class WebRTCHandler:
                 try:
                     muxer = self.hls_muxers.get(device_id)
                     if muxer:
+                        if muxer.get("video_info") is None:
+                            muxer["video_info"] = (frame.width, frame.height)
                         muxer["video_queue"].put_nowait((frame, received_at))
                         muxer["video_ready"] = True
                 except asyncio.QueueFull:
@@ -924,6 +947,8 @@ class WebRTCHandler:
                     muxer = self.hls_muxers.get(device_id)
                     # Audio received before the first decoded video frame predates the HLS timeline.
                     if muxer and muxer["video_ready"]:
+                        if muxer.get("audio_info") is None:
+                            muxer["audio_info"] = (len(frame.layout.channels), frame.sample_rate)
                         try:
                             muxer["audio_queue"].put_nowait(frame)
                             muxer["audio_ready"] = True
@@ -1124,31 +1149,42 @@ class WebRTCHandler:
         # Add video stream if ready
         if muxer["video_ready"]:
             try:
-                # Wait up to 0.2 seconds for a video frame to get correct dimensions
-                video_frame = None
-                wait_count = 0
-                while wait_count < 40 and not video_frame:
+                width = height = None
+                if muxer.get("video_info") is not None:
+                    width, height = muxer["video_info"]
+
+                if width is None:
+                    # Wait up to 0.2 seconds for a video frame to get correct dimensions
+                    video_frame = None
+                    wait_count = 0
+                    while wait_count < 40 and not video_frame:
+                        try:
+                            video_item = muxer["video_queue"].get_nowait()
+                            if isinstance(video_item, tuple):
+                                video_frame, _ = video_item
+                            else:
+                                video_frame = video_item
+                        except asyncio.QueueEmpty:
+                            await asyncio.sleep(0.005)
+                            wait_count += 1
+
+                    if not video_frame:
+                        LOGGER.warning("Video ready but no frame available to start segment; retrying later")
+                        container.close()
+                        muxer["no_frame_retries"] += 1
+                        muxer["container"] = None
+                        await asyncio.sleep(min(0.5, 0.05 * muxer["no_frame_retries"]))
+                        return
+                    muxer["no_frame_retries"] = 0
+
+                    width = video_frame.width
+                    height = video_frame.height
+                    muxer["video_info"] = (width, height)
+                    # Put the frame back in the queue (safe: we just removed one)
                     try:
-                        video_item = muxer["video_queue"].get_nowait()
-                        if isinstance(video_item, tuple):
-                            video_frame, _ = video_item
-                        else:
-                            video_frame = video_item
-                    except asyncio.QueueEmpty:
-                        await asyncio.sleep(0.005)
-                        wait_count += 1
-
-                if not video_frame:
-                    LOGGER.warning("Video ready but no frame available to start segment; retrying later")
-                    container.close()
-                    muxer["no_frame_retries"] += 1
-                    muxer["container"] = None
-                    await asyncio.sleep(min(0.5, 0.05 * muxer["no_frame_retries"]))
-                    return
-                muxer["no_frame_retries"] = 0
-
-                width = video_frame.width
-                height = video_frame.height
+                        muxer["video_queue"].put_nowait(video_frame)
+                    except asyncio.QueueFull:
+                        LOGGER.debug("[VIDEO] Queue full when returning peeked frame, frame will be skipped")
 
                 # Force a stable framerate to avoid mis-detected 120fps and segment glitches
                 fps = 30
@@ -1182,12 +1218,6 @@ class WebRTCHandler:
                     ),
                 }
                 muxer["video_stream"] = video_stream
-
-                # Put the frame back in the queue (safe: we just removed one)
-                try:
-                    muxer["video_queue"].put_nowait(video_frame)
-                except asyncio.QueueFull:
-                    LOGGER.debug("[VIDEO] Queue full when returning peeked frame, frame will be skipped")
             except (OSError, RuntimeError, ValueError) as e:
                 LOGGER.warning("Error adding video stream: {}".format(e))
                 try:
@@ -1200,19 +1230,31 @@ class WebRTCHandler:
         # Add audio stream if ready and not previously failed
         if muxer["audio_ready"] and not muxer.get("audio_failed"):
             try:
-                # Wait up to 1 second for an audio frame to get correct parameters
-                audio_frame = None
-                wait_count = 0
-                while wait_count < 100 and not audio_frame:
-                    try:
-                        audio_frame = muxer["audio_queue"].get_nowait()
-                    except asyncio.QueueEmpty:
-                        await asyncio.sleep(0.01)
-                        wait_count += 1
+                num_channels = sample_rate = None
+                if muxer.get("audio_info") is not None:
+                    num_channels, sample_rate = muxer["audio_info"]
 
-                if audio_frame:
-                    num_channels = len(audio_frame.layout.channels)
-                    sample_rate = audio_frame.sample_rate
+                if num_channels is None:
+                    # Wait up to 1 second for an audio frame to get correct parameters
+                    audio_frame = None
+                    wait_count = 0
+                    while wait_count < 100 and not audio_frame:
+                        try:
+                            audio_frame = muxer["audio_queue"].get_nowait()
+                        except asyncio.QueueEmpty:
+                            await asyncio.sleep(0.01)
+                            wait_count += 1
+
+                    if audio_frame:
+                        num_channels = len(audio_frame.layout.channels)
+                        sample_rate = audio_frame.sample_rate
+                        muxer["audio_info"] = (num_channels, sample_rate)
+                        try:
+                            muxer["audio_queue"].put_nowait(audio_frame)
+                        except asyncio.QueueFull:
+                            LOGGER.debug("[AUDIO] Queue full when returning peeked frame, frame will be skipped")
+
+                if num_channels is not None:
                     LOGGER.debug(
                         "[AUDIO] Creating audio stream: {}ch @ {}Hz".format(
                             num_channels,
@@ -1237,13 +1279,6 @@ class WebRTCHandler:
                             LOGGER.error("[AUDIO] Failed to create audio stream: {}".format(e))
                             muxer["audio_stream"] = None
                             muxer["audio_failed"] = True
-
-                    # Put the frame back in the queue
-                    if muxer["audio_stream"]:
-                        try:
-                            muxer["audio_queue"].put_nowait(audio_frame)
-                        except asyncio.QueueFull:
-                            LOGGER.debug("[AUDIO] Queue full when returning peeked frame, frame will be skipped")
             except (OSError, RuntimeError, ValueError) as e:
                 LOGGER.error("[AUDIO] Error adding audio stream: {}".format(e))
                 muxer["audio_failed"] = True
