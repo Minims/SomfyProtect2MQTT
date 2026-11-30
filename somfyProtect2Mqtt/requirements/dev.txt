@@ -35,7 +35,7 @@ pluggy==1.7.0
     # via pytest
 pygments==2.21.0
     # via pytest
-pylint==4.1.3
+pylint==4.1.4
 pytest==9.2.0
 pytokens==0.4.1
     # via black
