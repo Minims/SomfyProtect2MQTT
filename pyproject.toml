@@ -24,7 +24,7 @@ dependencies = [
 dev = [
     "pytest==9.2.0",
     "black==26.10.1",
-    "pylint==4.1.4",
+    "pylint==4.1.5",
     "isort==9.0.2",
 ]
 
