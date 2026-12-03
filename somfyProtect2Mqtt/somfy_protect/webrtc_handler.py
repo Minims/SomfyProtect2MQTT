@@ -474,7 +474,7 @@ class WebRTCHandler:
             LOGGER.info("Connection state is {}".format(pc.connectionState))
             if pc.connectionState == "connected":
                 LOGGER.info("WebRTC connection established")
-                for transceiver in pc.transceivers:
+                for transceiver in pc.getTransceivers():
                     if transceiver.kind == "video" and transceiver.receiver.track is not None:
                         try:
                             await transceiver.receiver._send_pli(transceiver.receiver.track.ssrc)
