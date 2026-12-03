@@ -446,7 +446,7 @@ class SomfyProtectWebsocket:
             self._webrtc_reconnect_attempts.pop(device_id, None)
             return
         try:
-            await asyncio.sleep((2, 5, 15)[attempt])
+            await asyncio.sleep((1, 2, 5)[attempt])
             if self._closing or device_id in self._webrtc_current_sessions:
                 return
             session_id = self.start_webrtc_stream(site_id, device_id)
