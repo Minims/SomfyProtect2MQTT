@@ -276,6 +276,7 @@ class WebRTCHandler:
         # HLS HTTP server for go2rtc
         self.hls_muxers = {}  # Store HLS muxers per device_id
         self.hls_segments = {}  # Store HLS segments and playlists per device_id
+        self.device_segment_indices = {}  # Persistent segment index per device across reconnections
         self.hls_server = None
         self.hls_host = hls_host
         self.hls_port = hls_port
@@ -921,6 +922,7 @@ class WebRTCHandler:
             "playlist": b"",
         }
 
+        starting_index = self.device_segment_indices.get(device_id, 0)
         self.hls_muxers[device_id] = {
             "temp_dir": temp_dir,
             "video_track": None,
@@ -932,7 +934,7 @@ class WebRTCHandler:
             "audio_stream": None,
             "video_info": None,
             "audio_info": None,
-            "segment_index": 0,
+            "segment_index": starting_index,
             "segment_start_time": None,
             "current_segment_path": None,
             "frame_count": 0,
@@ -1355,6 +1357,7 @@ class WebRTCHandler:
         muxer["current_segment_path"] = segment_path
         muxer["segment_start_time"] = time.time()
         muxer["segment_index"] += 1
+        self.device_segment_indices[device_id] = muxer["segment_index"]
         muxer["frame_count"] = 0
 
     async def _close_hls_segment(self, device_id):

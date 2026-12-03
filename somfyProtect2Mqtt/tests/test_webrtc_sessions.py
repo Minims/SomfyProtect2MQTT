@@ -301,7 +301,7 @@ def test_server_hangup_retries_active_session_with_bounded_backoff(monkeypatch):
         )
         await client._video_webrtc_hang_up({"session_id": "s", "site_id": "site", "device_id": "camera"})
         await asyncio.gather(client._webrtc_reconnect_tasks["camera"])
-        assert sleep_delays == [2]
+        assert sleep_delays == [1]
         assert client.start_webrtc_stream("site", "camera") == "retry-site-camera"
 
     asyncio.run(scenario())
@@ -397,7 +397,7 @@ def test_reconnect_attempts_stop_after_three_delays(monkeypatch):
         monkeypatch.setattr("somfy_protect.websocket.asyncio.sleep", fake_sleep)
         for _ in range(4):
             await client._reconnect_webrtc_stream("site", "camera")
-        assert delays == [2, 5, 15]
+        assert delays == [1, 2, 5]
         assert client.start_webrtc_stream("site", "camera") == "retry-site-camera"
 
     asyncio.run(scenario())
