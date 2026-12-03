@@ -161,10 +161,24 @@ def update_keyfob_presence(websocket_client, message: dict) -> None:
 
 
 def device_status(websocket_client, message: dict) -> None:
-    """Handle device status movement events."""
+    """Handle device status events: motion pulse and telemetry updates."""
     site_id = message.get("site_id")
     device_id = message.get("device_id")
     if not site_id or not device_id:
         LOGGER.warning("Missing site_id or device_id for device status event")
         return
     pulse_motion_sensor(websocket_client, site_id, device_id)
+
+    # Publish telemetry fields present in the websocket message
+    telemetry_keys = ("battery_level", "rlink_quality", "temperature", "temperatureAt", "last_status_at")
+    telemetry = {k: str(message[k]) for k in telemetry_keys if k in message}
+    if telemetry:
+        topic = (
+            f"{websocket_client.mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}" f"/{site_id}/{device_id}/state"
+        )
+        mqtt_publish(
+            mqtt_client=websocket_client.mqtt_client,
+            topic=topic,
+            payload=telemetry,
+            retain=True,
+        )
