@@ -1,6 +1,7 @@
 """WebRTC Handler for Somfy Protect Cameras"""
 
 import asyncio
+import ipaddress
 import json
 import logging
 import math
@@ -16,8 +17,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 from typing import Optional
 
+import aioice.ice
+
 # Suppress ffmpeg/libav warnings at C library level
 import av
+import ifaddr
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
 from aiortc.sdp import candidate_from_sdp
@@ -45,6 +49,63 @@ DEFAULT_HLS_PORT = 8090
 
 # The shape of `expires_at` in a video.webrtc.turn.config message.
 TURN_EXPIRY_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+_original_get_host_addresses = aioice.ice.get_host_addresses
+
+
+def _filtered_get_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
+    for handler in getattr(WebRTCHandler, "_instances", set()):
+        if getattr(handler, "webrtc_ip", None):
+            return [handler.webrtc_ip]
+
+    addresses = []
+    try:
+        for adapter in ifaddr.get_adapters():
+            name = adapter.name.lower()
+            if any(
+                v in name
+                for v in (
+                    "docker",
+                    "veth",
+                    "br-",
+                    "tailscale",
+                    "tun",
+                    "tap",
+                    "virbr",
+                    "kube",
+                    "wg",
+                    "utun",
+                    "virtual",
+                    "bridge",
+                )
+            ):
+                continue
+            for ip in adapter.ips:
+                ip_str = ip.ip if isinstance(ip.ip, str) else (ip.ip[0] if isinstance(ip.ip, tuple) else None)
+                if not ip_str or ip_str == "127.0.0.1" or ip_str.startswith("::"):
+                    continue
+                try:
+                    addr_obj = ipaddress.ip_address(ip_str)
+                    if addr_obj.version == 4:
+                        if ipaddress.IPv4Address("100.64.0.0") <= addr_obj <= ipaddress.IPv4Address("100.127.255.255"):
+                            continue
+                        if ipaddress.IPv4Address("172.17.0.0") <= addr_obj <= ipaddress.IPv4Address("172.31.255.255"):
+                            continue
+                    addresses.append(ip_str)
+                except ValueError:
+                    continue
+    except Exception as e:
+        logger_obj = logging.getLogger(__name__)
+        logger_obj.debug("Error filtering host addresses, falling back to original: {}".format(e))
+
+    if addresses:
+        return addresses
+    return _original_get_host_addresses(use_ipv4, use_ipv6)
+
+
+if getattr(aioice.ice.get_host_addresses, "__name__", "") != "_filtered_get_host_addresses":
+    aioice.ice.get_host_addresses = _filtered_get_host_addresses
 
 
 class HLSHandler(BaseHTTPRequestHandler):
@@ -168,6 +229,8 @@ class SilenceAudioTrack(AudioStreamTrack):
 class WebRTCHandler:
     """Handles WebRTC connections for Somfy Protect cameras"""
 
+    _instances = set()
+
     def __init__(
         self,
         mqtt_client,
@@ -176,6 +239,7 @@ class WebRTCHandler:
         streaming_config=None,
         hls_host=DEFAULT_HLS_HOST,
         hls_port=DEFAULT_HLS_PORT,
+        webrtc_ip=None,
     ):
         """
         Initialize WebRTC handler
@@ -187,11 +251,14 @@ class WebRTCHandler:
             streaming_config: Streaming configuration ("mqtt", "go2rtc", etc.)
             hls_host: Address the HLS server binds to
             hls_port: Port the HLS server binds to
+            webrtc_ip: Optional forced local IP for WebRTC candidates
         """
         self.mqtt_client = mqtt_client
         self.mqtt_config = mqtt_config
         self.send_websocket = send_websocket_callback
         self.streaming_config = streaming_config
+        self.webrtc_ip = webrtc_ip
+        self.__class__._instances.add(self)
         self.peer_connections = {}
         self.device_sessions = {}
         self._offer_locks = {}
@@ -712,6 +779,7 @@ class WebRTCHandler:
         Cleanup all WebRTC resources - peer connections, tasks, HLS server, etc.
         Should be called when shutting down the handler.
         """
+        self.__class__._instances.discard(self)
         LOGGER.info("Starting WebRTC handler cleanup...")
         offer_tasks = list(self._offer_tasks.values())
         for task in offer_tasks:

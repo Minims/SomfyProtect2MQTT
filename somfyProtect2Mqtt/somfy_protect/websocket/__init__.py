@@ -61,6 +61,7 @@ class SomfyProtectWebsocket:
         self.streaming_config = config.get("streaming")
         self.hls_host = config.get("hls_host", DEFAULT_HLS_HOST)
         self.hls_port = config.get("hls_port", DEFAULT_HLS_PORT)
+        self.webrtc_ip = config.get("webrtc_ip")
         self.api = api
         self.sso = sso
         self.last_message_at = time.time()
@@ -85,6 +86,7 @@ class SomfyProtectWebsocket:
             streaming_config=self.streaming_config,
             hls_host=self.hls_host,
             hls_port=self.hls_port,
+            webrtc_ip=self.webrtc_ip,
         )
 
         # Create a dedicated event loop for async operations in a separate thread
