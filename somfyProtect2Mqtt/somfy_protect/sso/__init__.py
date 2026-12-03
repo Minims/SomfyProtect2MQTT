@@ -51,7 +51,7 @@ def read_token_from_file(cache_path: str = DEFAULT_CACHE_FILENAME) -> Dict[str, 
     try:
         with open(file=cache_path, mode="r", encoding="utf8") as cache:
             return json.loads(cache.read())
-    except (IOError, JSONDecodeError):
+    except IOError, JSONDecodeError:
         return {}
 
 
@@ -193,7 +193,7 @@ class SomfyProtectSso:
         if retry_after_header is not None:
             try:
                 retry_after_seconds = max(int(retry_after_header), 0)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 retry_after_seconds = 0
 
         self._token_retry_after_seconds = retry_after_seconds

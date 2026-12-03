@@ -95,7 +95,7 @@ class MQTTClient:
                     client.reconnect()
                     LOGGER.info("Reconnecting to MQTT: Success")
                     break
-                except (ConnectionRefusedError, OSError):
+                except ConnectionRefusedError, OSError:
                     LOGGER.warning("Reconnecting to MQTT fails")
                     sleep(backoff)
                     backoff = min(backoff * 2, 60)
