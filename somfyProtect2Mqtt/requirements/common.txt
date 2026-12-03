@@ -4,7 +4,7 @@ aenum==3.1.17
     # via somfyprotect2mqtt
 aioice==0.15.1
     # via aiortc
-aiortc==1.17.0
+aiortc==1.17.2
     # via somfyprotect2mqtt
 av==19.0.2
     # via aiortc

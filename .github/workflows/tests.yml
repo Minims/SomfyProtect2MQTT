@@ -8,9 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.1
         with:
-          version: 0.13.10
+          version: 0.13.12
       - run: uv sync --locked
       - run: uv run --locked python -m pytest -q
       - name: Verify exported requirements
