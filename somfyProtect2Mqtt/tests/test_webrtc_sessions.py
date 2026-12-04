@@ -281,6 +281,7 @@ def _websocket_for_reconnect_tests():
     client._webrtc_current_sessions = {}
     client._webrtc_reconnect_tasks = {}
     client._webrtc_reconnect_attempts = {}
+    client._webrtc_session_started = {}
     client._closing = False
     client.webrtc_handler = AsyncMock()
     client.start_webrtc_stream = lambda site_id, device_id: f"retry-{site_id}-{device_id}"
@@ -399,5 +400,64 @@ def test_reconnect_attempts_stop_after_three_delays(monkeypatch):
             await client._reconnect_webrtc_stream("site", "camera")
         assert delays == [1, 2, 5]
         assert client.start_webrtc_stream("site", "camera") == "retry-site-camera"
+
+    asyncio.run(scenario())
+
+
+# Short session: attempt 2 -> 3 (budget nearly spent). Stable session: fresh budget -> 1.
+@pytest.mark.parametrize("lifetime,expected_attempts", [(5, 3), (120, 1)])
+def test_only_stable_sessions_reset_retry_budget(monkeypatch, lifetime, expected_attempts):
+    """Issue #302: a session announcement alone must not reset the reconnect counter."""
+
+    async def scenario():
+        client = _websocket_for_reconnect_tests()
+        monkeypatch.setattr("somfy_protect.websocket.asyncio.sleep", AsyncMock())
+        client._webrtc_reconnect_attempts["camera"] = 2
+        now = [1000.0]
+        monkeypatch.setattr("somfy_protect.websocket.time.monotonic", lambda: now[0])
+        client._video_webrtc_session(
+            {"session_id": "s", "request_session_id": None, "site_id": "site", "device_id": "camera"}
+        )
+        assert client._webrtc_reconnect_attempts["camera"] == 2
+        now[0] += lifetime
+        await client._video_webrtc_hang_up({"session_id": "s", "site_id": "site", "device_id": "camera"})
+        await asyncio.gather(*client._webrtc_reconnect_tasks.values())
+        assert client._webrtc_reconnect_attempts["camera"] == expected_attempts
+
+    asyncio.run(scenario())
+
+
+def test_request_keyframe_uses_received_ssrc():
+    """Issue #302: aiortc has no _send_pli / track.ssrc; PLI must target the received SSRC."""
+
+    async def scenario():
+        receiver = SimpleNamespace(
+            getSynchronizationSources=lambda: [SimpleNamespace(source=1234)], _send_rtcp_pli=AsyncMock()
+        )
+        audio = SimpleNamespace(kind="audio", receiver=SimpleNamespace(_send_rtcp_pli=AsyncMock()))
+        pc = SimpleNamespace(getTransceivers=lambda: [audio, SimpleNamespace(kind="video", receiver=receiver)])
+        await WebRTCHandler._request_keyframe(pc)
+        receiver._send_rtcp_pli.assert_awaited_once_with(1234)
+        audio.receiver._send_rtcp_pli.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_video_wait_timeout_closes_session(monkeypatch):
+    """Issue #302: a muxer that never gets video must release its WebRTC session."""
+
+    async def scenario():
+        monkeypatch.setattr("somfy_protect.webrtc_handler.HLS_TRACK_WAIT_SECONDS", 0)
+        handler = WebRTCHandler(None, {}, lambda message: None, "go2rtc")
+        pc = AsyncMock()
+        handler.peer_connections["s"] = pc
+        handler.device_sessions["camera"] = "s"
+        handler._init_hls_muxer("camera")
+        await asyncio.gather(*handler.hls_muxers["camera"]["tasks"], return_exceptions=True)
+        await asyncio.gather(*list(handler.active_tasks), return_exceptions=True)
+        assert "s" not in handler.peer_connections
+        assert "camera" not in handler.hls_muxers
+        pc.close.assert_awaited_once()
+        await handler.cleanup()
 
     asyncio.run(scenario())
