@@ -1,8 +1,44 @@
-"""Limit repeated H264 startup warnings without muting decoder failures."""
+"""Logging filters: limit repeated H264 startup warnings and redact credentials."""
 
 import logging
+import re
 import threading
 import time
+
+SECRET_PATTERNS = (
+    (re.compile(r"(access_token=)[^&\s'\"]+", re.IGNORECASE), r"\1****"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), r"\1****"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask OAuth tokens found in a log message.
+
+    Args:
+        text (str): Message that may contain an access token.
+
+    Returns:
+        str: Message with token values replaced by ``****``.
+    """
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Mask OAuth tokens in every record, including urllib3 retry warnings and exception text."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = redact_secrets(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact_secrets(record.exc_text)
+        return True
 
 
 class H264DecodeWarningFilter(logging.Filter):
