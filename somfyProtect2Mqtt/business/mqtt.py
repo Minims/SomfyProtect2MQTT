@@ -18,6 +18,18 @@ from utils import parse_boolean
 
 LOGGER = logging.getLogger(__name__)
 SUBSCRIBE_TOPICS: set[str] = set()
+DEVICE_STATE_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def cache_device_state(site_id: str, device_id: str, state: dict) -> None:
+    """Cache full or merged device state."""
+    if site_id and device_id and isinstance(state, dict):
+        DEVICE_STATE_CACHE[(site_id, device_id)] = dict(state)
+
+
+def get_cached_device_state(site_id: str, device_id: str) -> dict:
+    """Retrieve cached device state or empty dict."""
+    return dict(DEVICE_STATE_CACHE.get((site_id, device_id), {}))
 
 
 def register_subscribe_topic(topic: str) -> None:
@@ -91,6 +103,7 @@ def publish_site_state(
 def publish_device_state(mqtt_client, mqtt_config, site_id, device) -> None:
     """Publish device status payload to MQTT."""
     payload = build_device_status_payload(device)
+    cache_device_state(site_id, device.id, payload)
     mqtt_publish(
         mqtt_client=mqtt_client,
         topic=f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device.id}/state",

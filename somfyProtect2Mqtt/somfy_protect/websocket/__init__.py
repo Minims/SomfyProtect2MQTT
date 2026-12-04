@@ -61,6 +61,7 @@ class SomfyProtectWebsocket:
         self.streaming_config = config.get("streaming")
         self.hls_host = config.get("hls_host", DEFAULT_HLS_HOST)
         self.hls_port = config.get("hls_port", DEFAULT_HLS_PORT)
+        self.webrtc_ip = config.get("webrtc_ip")
         self.api = api
         self.sso = sso
         self.last_message_at = time.time()
@@ -85,6 +86,7 @@ class SomfyProtectWebsocket:
             streaming_config=self.streaming_config,
             hls_host=self.hls_host,
             hls_port=self.hls_port,
+            webrtc_ip=self.webrtc_ip,
         )
 
         # Create a dedicated event loop for async operations in a separate thread
@@ -444,7 +446,7 @@ class SomfyProtectWebsocket:
             self._webrtc_reconnect_attempts.pop(device_id, None)
             return
         try:
-            await asyncio.sleep((2, 5, 15)[attempt])
+            await asyncio.sleep((1, 2, 5)[attempt])
             if self._closing or device_id in self._webrtc_current_sessions:
                 return
             session_id = self.start_webrtc_stream(site_id, device_id)
