@@ -468,12 +468,7 @@ class WebRTCHandler:
             LOGGER.info("Connection state is {}".format(pc.connectionState))
             if pc.connectionState == "connected":
                 LOGGER.info("WebRTC connection established")
-                for transceiver in pc.getTransceivers():
-                    if transceiver.kind == "video" and transceiver.receiver.track is not None:
-                        try:
-                            await transceiver.receiver._send_pli(transceiver.receiver.track.ssrc)
-                        except Exception as e:
-                            LOGGER.debug("Initial PLI send skipped: {}".format(e))
+                await self._request_keyframe(pc)
             elif pc.connectionState == "failed":
                 LOGGER.error("WebRTC connection failed")
                 await self.close_session(session_id)
@@ -746,6 +741,19 @@ class WebRTCHandler:
             await pc.addIceCandidate(candidate)
         except (AssertionError, TypeError, ValueError, RuntimeError) as e:
             LOGGER.error(f"Failed to add remote ICE candidate: {e}")
+
+    @staticmethod
+    async def _request_keyframe(pc) -> None:
+        """Send a PLI for every video SSRC received recently."""
+        for transceiver in pc.getTransceivers():
+            if transceiver.kind != "video":
+                continue
+            receiver = transceiver.receiver
+            for source in receiver.getSynchronizationSources():
+                try:
+                    await receiver._send_rtcp_pli(source.source)  # pylint: disable=protected-access
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    LOGGER.debug("PLI send skipped: {}".format(e))
 
     async def close_session(self, session_id):
         """
@@ -1082,6 +1090,12 @@ class WebRTCHandler:
                 elapsed = time.time() - wait_start
                 if elapsed > HLS_TRACK_WAIT_SECONDS:
                     LOGGER.error("[TRACKS] Timeout waiting for video track (>{:.1f}s), aborting muxer".format(elapsed))
+                    session_id = self.device_sessions.get(device_id)
+                    if session_id:
+                        # Separate task: close_session cancels this muxer task and awaits it
+                        task = asyncio.create_task(self.close_session(session_id))
+                        self.active_tasks.add(task)
+                        task.add_done_callback(self.active_tasks.discard)
                     return
                 await asyncio.sleep(0.1)
 
