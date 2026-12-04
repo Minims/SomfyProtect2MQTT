@@ -282,6 +282,7 @@ def _websocket_for_reconnect_tests():
     client._webrtc_reconnect_tasks = {}
     client._webrtc_reconnect_attempts = {}
     client._webrtc_session_started = {}
+    client._webrtc_video_sessions = set()
     client._closing = False
     client.webrtc_handler = AsyncMock()
     client.start_webrtc_stream = lambda site_id, device_id: f"retry-{site_id}-{device_id}"
@@ -404,10 +405,18 @@ def test_reconnect_attempts_stop_after_three_delays(monkeypatch):
     asyncio.run(scenario())
 
 
-# Short session: attempt 2 -> 3 (budget nearly spent). Stable session: fresh budget -> 1.
-@pytest.mark.parametrize("lifetime,expected_attempts", [(5, 3), (120, 1)])
-def test_only_stable_sessions_reset_retry_budget(monkeypatch, lifetime, expected_attempts):
-    """Issue #302: a session announcement alone must not reset the reconnect counter."""
+# Only a session that lasted >= WEBRTC_STABLE_SECONDS AND received video resets the retry budget.
+@pytest.mark.parametrize(
+    "lifetime,had_video,expected_attempts",
+    [
+        (5, False, 3),
+        (5, True, 3),
+        (120, False, 3),
+        (120, True, 1),
+    ],
+)
+def test_only_stable_sessions_with_video_reset_retry_budget(monkeypatch, lifetime, had_video, expected_attempts):
+    """Issue #302: retry budget resets only when a session lasted >= 60 s and received video."""
 
     async def scenario():
         client = _websocket_for_reconnect_tests()
@@ -418,11 +427,14 @@ def test_only_stable_sessions_reset_retry_budget(monkeypatch, lifetime, expected
         client._video_webrtc_session(
             {"session_id": "s", "request_session_id": None, "site_id": "site", "device_id": "camera"}
         )
+        if had_video:
+            client._mark_webrtc_video_received("s")
         assert client._webrtc_reconnect_attempts["camera"] == 2
         now[0] += lifetime
         await client._video_webrtc_hang_up({"session_id": "s", "site_id": "site", "device_id": "camera"})
         await asyncio.gather(*client._webrtc_reconnect_tasks.values())
         assert client._webrtc_reconnect_attempts["camera"] == expected_attempts
+        assert "s" not in client._webrtc_video_sessions
 
     asyncio.run(scenario())
 
@@ -439,6 +451,100 @@ def test_request_keyframe_uses_received_ssrc():
         await WebRTCHandler._request_keyframe(pc)
         receiver._send_rtcp_pli.assert_awaited_once_with(1234)
         audio.receiver._send_rtcp_pli.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_request_keyframe_waits_for_delayed_ssrc(monkeypatch):
+    """Issue #302: PLI waits briefly if getSynchronizationSources() is empty right at connected."""
+    sleep_calls = []
+
+    async def fake_sleep(delay):
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr("somfy_protect.webrtc_handler.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("somfy_protect.webrtc_handler.PLI_WAIT_SECONDS", 5.0)
+    monkeypatch.setattr("somfy_protect.webrtc_handler.PLI_POLL_INTERVAL", 0.2)
+
+    polls = iter([[], [], [SimpleNamespace(source=5678)]])
+    receiver = SimpleNamespace(getSynchronizationSources=lambda: next(polls), _send_rtcp_pli=AsyncMock())
+    pc = SimpleNamespace(
+        connectionState="connected",
+        getTransceivers=lambda: [SimpleNamespace(kind="video", receiver=receiver)],
+    )
+
+    asyncio.run(WebRTCHandler._request_keyframe(pc))
+    receiver._send_rtcp_pli.assert_awaited_once_with(5678)
+    assert sleep_calls == [0.2, 0.2]
+
+
+def test_request_keyframe_times_out_without_ssrc(monkeypatch):
+    """Issue #302: PLI polling stops cleanly after PLI_WAIT_SECONDS when no SSRC arrives."""
+    now = [100.0]
+
+    async def fake_sleep(delay):
+        now[0] += delay
+
+    monkeypatch.setattr("somfy_protect.webrtc_handler.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("somfy_protect.webrtc_handler.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("somfy_protect.webrtc_handler.PLI_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr("somfy_protect.webrtc_handler.PLI_POLL_INTERVAL", 0.4)
+
+    receiver = SimpleNamespace(getSynchronizationSources=lambda: [], _send_rtcp_pli=AsyncMock())
+    pc = SimpleNamespace(
+        connectionState="connected",
+        getTransceivers=lambda: [SimpleNamespace(kind="video", receiver=receiver)],
+    )
+
+    asyncio.run(WebRTCHandler._request_keyframe(pc))
+    receiver._send_rtcp_pli.assert_not_awaited()
+    assert now[0] == pytest.approx(101.0)
+
+
+def test_request_keyframe_stops_when_peer_closed(monkeypatch):
+    """Issue #302: PLI polling exits promptly if the peer connection closes."""
+    sleep_calls = []
+
+    async def fake_sleep(delay):
+        sleep_calls.append(delay)
+        pc.connectionState = "closed"
+
+    monkeypatch.setattr("somfy_protect.webrtc_handler.asyncio.sleep", fake_sleep)
+    receiver = SimpleNamespace(getSynchronizationSources=lambda: [], _send_rtcp_pli=AsyncMock())
+    pc = SimpleNamespace(
+        connectionState="connected",
+        getTransceivers=lambda: [SimpleNamespace(kind="video", receiver=receiver)],
+    )
+
+    asyncio.run(WebRTCHandler._request_keyframe(pc))
+    receiver._send_rtcp_pli.assert_not_awaited()
+    assert len(sleep_calls) == 1
+
+
+@pytest.mark.parametrize("frame_count,expected_notified", [(0, []), (5, ["s"])])
+def test_hls_segment_notifies_video_received_only_with_video_frames(frame_count, expected_notified):
+    """Issue #302: only HLS segments containing video frames mark the session as receiving video."""
+
+    async def scenario():
+        notified = []
+        handler = WebRTCHandler(None, {}, lambda message: None, "go2rtc", on_video_received=notified.append)
+        handler.device_sessions["camera"] = "s"
+        handler._init_hls_muxer("camera")
+        muxer = handler.hls_muxers["camera"]
+        for task in muxer["tasks"]:
+            task.cancel()
+        await asyncio.gather(*muxer["tasks"], return_exceptions=True)
+
+        muxer["container"] = SimpleNamespace(close=lambda: None)
+        muxer["segment_index"] = 1
+        muxer["frame_count"] = frame_count
+        segment_path = f"{muxer['temp_dir']}/segment0.ts"
+        with open(segment_path, "wb") as segment_file:
+            segment_file.write(b"\x47" * 188)
+
+        await handler._close_hls_segment("camera")
+        assert notified == expected_notified
+        await handler.cleanup()
 
     asyncio.run(scenario())
 

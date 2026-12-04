@@ -41,6 +41,10 @@ logging.getLogger("aiortc.codecs.h264").setLevel(logging.ERROR)
 # has to outlast that negotiation rather than the frame interval.
 HLS_TRACK_WAIT_SECONDS = 30
 
+# How long to wait for an inbound video SSRC before giving up on sending the initial PLI.
+PLI_WAIT_SECONDS = 5.0
+PLI_POLL_INTERVAL = 0.2
+
 # Where the HLS server listens. The defaults keep it reachable from another container,
 # as the Home Assistant add-on needs; an installation whose reader is on the same host
 # can narrow the address, and one whose port is already taken can move it.
@@ -235,6 +239,7 @@ class WebRTCHandler:
         hls_host=DEFAULT_HLS_HOST,
         hls_port=DEFAULT_HLS_PORT,
         webrtc_ip=None,
+        on_video_received=None,
     ):
         """
         Initialize WebRTC handler
@@ -247,12 +252,15 @@ class WebRTCHandler:
             hls_host: Address the HLS server binds to
             hls_port: Port the HLS server binds to
             webrtc_ip: Optional forced local IP for WebRTC candidates
+            on_video_received: Optional callback invoked with session_id once video is received
         """
         self.mqtt_client = mqtt_client
         self.mqtt_config = mqtt_config
         self.send_websocket = send_websocket_callback
         self.streaming_config = streaming_config
         self.webrtc_ip = webrtc_ip
+        self._on_video_received = on_video_received
+        self._notified_video_sessions = set()
         self.__class__._instances.add(self)
         self.peer_connections = {}
         self.device_sessions = {}
@@ -469,7 +477,9 @@ class WebRTCHandler:
             LOGGER.info("Connection state is {}".format(pc.connectionState))
             if pc.connectionState == "connected":
                 LOGGER.info("WebRTC connection established")
-                await self._request_keyframe(pc)
+                task = asyncio.create_task(self._request_keyframe(pc))
+                self.active_tasks.add(task)
+                task.add_done_callback(self.active_tasks.discard)
             elif pc.connectionState == "failed":
                 LOGGER.error("WebRTC connection failed")
                 await self.close_session(session_id)
@@ -525,6 +535,7 @@ class WebRTCHandler:
                                         byte_arr,
                                     )
                                     publish_snapshot_bytes(*snapshot_args)
+                                    self._notify_video_received(device_id)
                                     LOGGER.debug("Published frame to MQTT topic: {}".format(topic))
                                     frame_skip_counter = 0
                                 except (OSError, ValueError, RuntimeError) as e:
@@ -743,18 +754,45 @@ class WebRTCHandler:
         except (AssertionError, TypeError, ValueError, RuntimeError) as e:
             LOGGER.error(f"Failed to add remote ICE candidate: {e}")
 
+    def _notify_video_received(self, device_id: str) -> None:
+        """Notify the WebSocket layer once playable video is observed for a session."""
+        if not self._on_video_received:
+            return
+        session_id = self.device_sessions.get(device_id)
+        if session_id and session_id not in self._notified_video_sessions:
+            self._notified_video_sessions.add(session_id)
+            self._on_video_received(session_id)
+
     @staticmethod
-    async def _request_keyframe(pc) -> None:
-        """Send a PLI for every video SSRC received recently."""
-        for transceiver in pc.getTransceivers():
-            if transceiver.kind != "video":
-                continue
-            receiver = transceiver.receiver
+    async def _send_pli_to_video_receivers(video_receivers) -> bool:
+        """Send a PLI for every video SSRC available on the given receivers."""
+        sent = False
+        for receiver in video_receivers:
             for source in receiver.getSynchronizationSources():
                 try:
                     await receiver._send_rtcp_pli(source.source)  # pylint: disable=protected-access
+                    sent = True
                 except Exception as e:  # pylint: disable=broad-exception-caught
                     LOGGER.debug("PLI send skipped: {}".format(e))
+        return sent
+
+    @classmethod
+    async def _request_keyframe(cls, pc) -> None:
+        """Wait briefly for a video SSRC and send a PLI once available."""
+        deadline = time.monotonic() + PLI_WAIT_SECONDS
+        while True:
+            if getattr(pc, "connectionState", None) in ("closed", "failed"):
+                return
+            video_receivers = [t.receiver for t in pc.getTransceivers() if t.kind == "video"]
+            if not video_receivers:
+                return
+            if await cls._send_pli_to_video_receivers(video_receivers):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                LOGGER.debug("Timed out waiting for video SSRC before sending PLI")
+                return
+            await asyncio.sleep(min(PLI_POLL_INTERVAL, remaining))
 
     async def close_session(self, session_id):
         """
@@ -768,6 +806,7 @@ class WebRTCHandler:
             offer_task.cancel()
             await asyncio.gather(offer_task, return_exceptions=True)
         self._pending_candidates.pop(session_id, None)
+        self._notified_video_sessions.discard(session_id)
         pc = self.peer_connections.pop(session_id, None)
         self.turn_configs.pop(session_id, None)
         for device_id, current_session in list(self.device_sessions.items()):
@@ -800,6 +839,8 @@ class WebRTCHandler:
             if self.active_tasks:
                 await asyncio.gather(*self.active_tasks, return_exceptions=True)
             self.active_tasks.clear()
+        if hasattr(self, "_notified_video_sessions"):
+            self._notified_video_sessions.clear()
 
         # Close all peer connections
         if hasattr(self, "peer_connections") and self.peer_connections:
@@ -1413,6 +1454,8 @@ class WebRTCHandler:
                         self.hls_segments[device_id][segment_filename] = segment_data
                         muxer["segments"].append(segment_filename)
                         muxer["segment_durations"][segment_filename] = actual_duration
+                        if muxer["frame_count"] > 0:
+                            self._notify_video_received(device_id)
 
             # Update playlist
             self._update_hls_playlist(device_id)

@@ -63,6 +63,8 @@ class TestStopWebrtcStream:
         instance._owned_webrtc_sessions.add("SESSION1")
         instance._webrtc_session_context["SESSION1"] = ("site1", "cam1")
         instance._webrtc_reconnect_attempts["cam1"] = 1
+        instance._webrtc_session_started["cam1"] = 100.0
+        instance._webrtc_video_sessions.add("SESSION1")
 
         mock_future = MagicMock()
         with patch("asyncio.run_coroutine_threadsafe", return_value=mock_future):
@@ -71,6 +73,8 @@ class TestStopWebrtcStream:
         assert "cam1" not in instance._webrtc_current_sessions
         assert "SESSION1" not in instance._owned_webrtc_sessions
         assert "cam1" not in instance._webrtc_reconnect_attempts
+        assert "cam1" not in instance._webrtc_session_started
+        assert "SESSION1" not in instance._webrtc_video_sessions
         loop.close()
 
     def test_handle_action_stream_stop_webrtc(self):
