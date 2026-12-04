@@ -43,6 +43,8 @@ WEBSOCKET_SENSITIVE_KEYS = {
 }
 
 LOGGER = logging.getLogger(__name__)
+# A session must last this long before its retry budget is reset
+WEBRTC_STABLE_SECONDS = 60
 
 
 class SomfyProtectWebsocket:
@@ -61,6 +63,7 @@ class SomfyProtectWebsocket:
         self.streaming_config = config.get("streaming")
         self.hls_host = config.get("hls_host", DEFAULT_HLS_HOST)
         self.hls_port = config.get("hls_port", DEFAULT_HLS_PORT)
+        self.webrtc_ip = config.get("webrtc_ip")
         self.api = api
         self.sso = sso
         self.last_message_at = time.time()
@@ -70,6 +73,7 @@ class SomfyProtectWebsocket:
         self._webrtc_current_sessions = {}
         self._webrtc_reconnect_tasks = {}
         self._webrtc_reconnect_attempts = {}
+        self._webrtc_session_started = {}
         self._close_lock = threading.Lock()
         self._closing = False
         self._io_queue = queue.Queue(maxsize=SNAPSHOT_QUEUE_MAXSIZE)
@@ -85,6 +89,7 @@ class SomfyProtectWebsocket:
             streaming_config=self.streaming_config,
             hls_host=self.hls_host,
             hls_port=self.hls_port,
+            webrtc_ip=self.webrtc_ip,
         )
 
         # Create a dedicated event loop for async operations in a separate thread
@@ -426,6 +431,10 @@ class SomfyProtectWebsocket:
         await self.webrtc_handler.close_session(session_id)
         if context and self._webrtc_current_sessions.get(context[1]) == session_id:
             self._webrtc_current_sessions.pop(context[1], None)
+            # Only a session that streamed for a while earns a fresh retry budget
+            started = self._webrtc_session_started.pop(context[1], None)
+            if started is not None and time.monotonic() - started >= WEBRTC_STABLE_SECONDS:
+                self._webrtc_reconnect_attempts.pop(context[1], None)
             self._schedule_webrtc_reconnect(*context)
         elif context:
             self._webrtc_reconnect_attempts.pop(context[1], None)
@@ -444,7 +453,7 @@ class SomfyProtectWebsocket:
             self._webrtc_reconnect_attempts.pop(device_id, None)
             return
         try:
-            await asyncio.sleep((2, 5, 15)[attempt])
+            await asyncio.sleep((1, 2, 5)[attempt])
             if self._closing or device_id in self._webrtc_current_sessions:
                 return
             session_id = self.start_webrtc_stream(site_id, device_id)
@@ -490,7 +499,7 @@ class SomfyProtectWebsocket:
             if site_id and device_id:
                 self._webrtc_session_context[session_id] = (site_id, device_id)
                 self._webrtc_current_sessions[device_id] = session_id
-                self._webrtc_reconnect_attempts.pop(device_id, None)
+                self._webrtc_session_started[device_id] = time.monotonic()
                 reconnect_task = self._webrtc_reconnect_tasks.pop(device_id, None)
                 if reconnect_task is not None:
                     reconnect_task.cancel()

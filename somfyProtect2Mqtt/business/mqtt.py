@@ -18,6 +18,18 @@ from utils import parse_boolean
 
 LOGGER = logging.getLogger(__name__)
 SUBSCRIBE_TOPICS: set[str] = set()
+DEVICE_STATE_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def cache_device_state(site_id: str, device_id: str, state: dict) -> None:
+    """Cache full or merged device state."""
+    if site_id and device_id and isinstance(state, dict):
+        DEVICE_STATE_CACHE[(site_id, device_id)] = dict(state)
+
+
+def get_cached_device_state(site_id: str, device_id: str) -> dict:
+    """Retrieve cached device state or empty dict."""
+    return dict(DEVICE_STATE_CACHE.get((site_id, device_id), {}))
 
 
 def register_subscribe_topic(topic: str) -> None:
@@ -91,6 +103,7 @@ def publish_site_state(
 def publish_device_state(mqtt_client, mqtt_config, site_id, device) -> None:
     """Publish device status payload to MQTT."""
     payload = build_device_status_payload(device)
+    cache_device_state(site_id, device.id, payload)
     mqtt_publish(
         mqtt_client=mqtt_client,
         topic=f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device.id}/state",
@@ -228,12 +241,14 @@ def _handle_action(text_payload, context: MqttContext) -> bool:
     if device_id:
         LOGGER.info(f"Message received for Site ID: {site_id}, Device ID: {device_id}, Action: {text_payload}")
         if text_payload == "stream_stop":
+            # Videophones stream over WebRTC with video_backend None (#300): always drop any
+            # local session and reconnect loop; it is a no-op when none exists.
+            ws_client = getattr(context.mqtt_client, "websocket_client", None)
+            if ws_client:
+                ws_client.stop_webrtc_stream(site_id, device_id)
             device = context.api.get_device(site_id=site_id, device_id=device_id)
             if device.video_backend == "webrtc":
-                ws_client = getattr(context.mqtt_client, "websocket_client", None)
-                if ws_client:
-                    ws_client.stop_webrtc_stream(site_id, device_id)
-                else:
+                if not ws_client:
                     LOGGER.warning(
                         "No websocket client available to stop WebRTC stream for device {}".format(device_id)
                     )

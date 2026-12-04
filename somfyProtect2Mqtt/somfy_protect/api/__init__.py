@@ -3,11 +3,15 @@
 import base64
 import json
 import logging
+import os
+import tempfile
+import threading
 import time
 from json import JSONDecodeError
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+import certifi
 from constants import REQUEST_TIMEOUT
 from requests import RequestException, Response
 from requests_oauthlib import OAuth2Session
@@ -30,6 +34,10 @@ TEST_SIREN_ACTIONS = [f"test_{sound}" for sound in SIREN_TEST_SOUNDS]
 BASE_URL = "https://api.myfox.io"
 # Don't know how it works for now.
 VIDEO_URL = "https://video.myfox.io"
+# video.myfox.io still chains to DigiCert Global Root CA, which certifi no longer ships.
+VIDEO_EXTRA_CA = os.path.join(os.path.dirname(os.path.dirname(__file__)), "certs", "digicert_global_root_ca.pem")
+_VIDEO_CA_BUNDLE_LOCK = threading.Lock()
+_VIDEO_CA_BUNDLE: str | None = None
 # (MEDIA_TYPE_VIDEO, 1, 1; MEDIA_TYPE_AUDIO, 0, 0)
 
 ACCESS_LIST = ["gate", "latch", "lock", "unlock", "force_lock"]
@@ -101,6 +109,8 @@ class SomfyProtectApi:
 
         url = f"{base_url}{path}"
         kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+        if base_url == VIDEO_URL:
+            kwargs.setdefault("verify", video_ca_bundle())
 
         start_time = time.monotonic()
         try:
@@ -583,6 +593,35 @@ class SomfyProtectApi:
         )
         response.raise_for_status()
         return response.json()
+
+
+def video_ca_bundle() -> str:
+    """Build, once, a CA bundle made of certifi plus the root still used by video.myfox.io.
+
+    The bundle is written to the temporary directory so requests can verify the video API
+    without trusting the extra root for any other host.
+
+    Returns:
+        str: Path of the combined CA bundle, or certifi's bundle when the extra root is missing.
+    """
+    global _VIDEO_CA_BUNDLE  # pylint: disable=global-statement
+    with _VIDEO_CA_BUNDLE_LOCK:
+        if _VIDEO_CA_BUNDLE and os.path.isfile(_VIDEO_CA_BUNDLE):
+            return _VIDEO_CA_BUNDLE
+        try:
+            with open(certifi.where(), "r", encoding="ascii") as certifi_file:
+                bundle = certifi_file.read()
+            with open(VIDEO_EXTRA_CA, "r", encoding="ascii") as extra_file:
+                bundle = f"{bundle.rstrip()}\n{extra_file.read()}"
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="ascii", prefix="somfy_video_ca_", suffix=".pem", delete=False
+            ) as bundle_file:
+                bundle_file.write(bundle)
+        except OSError as e:
+            LOGGER.warning(f"Unable to build the video CA bundle, using certifi: {e}")
+            return certifi.where()
+        _VIDEO_CA_BUNDLE = bundle_file.name
+        return _VIDEO_CA_BUNDLE
 
 
 def _redact_url(url: str) -> str:

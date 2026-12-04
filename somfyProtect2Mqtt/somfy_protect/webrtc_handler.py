@@ -1,6 +1,7 @@
 """WebRTC Handler for Somfy Protect Cameras"""
 
 import asyncio
+import ipaddress
 import json
 import logging
 import math
@@ -16,8 +17,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 from typing import Optional
 
+import aioice.ice
+
 # Suppress ffmpeg/libav warnings at C library level
 import av
+import ifaddr
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
 from aiortc.sdp import candidate_from_sdp
@@ -45,6 +49,58 @@ DEFAULT_HLS_PORT = 8090
 
 # The shape of `expires_at` in a video.webrtc.turn.config message.
 TURN_EXPIRY_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+_original_get_host_addresses = aioice.ice.get_host_addresses
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale & co
+
+
+def _filtered_get_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
+    for handler in getattr(WebRTCHandler, "_instances", set()):
+        if getattr(handler, "webrtc_ip", None):
+            return [handler.webrtc_ip]
+
+    addresses = []
+    try:
+        for adapter in ifaddr.get_adapters():
+            name = adapter.name.lower()
+            if any(
+                v in name
+                for v in (
+                    "docker",
+                    "hassio",
+                    "veth",
+                    "br-",
+                    "tailscale",
+                    "tun",
+                    "tap",
+                    "virbr",
+                    "kube",
+                    "wg",
+                    "utun",
+                    "virtual",
+                    "bridge",
+                )
+            ):
+                continue
+            for ip in adapter.ips:
+                # Same rules as aioice: honour flags, drop loopback and scoped (link-local) IPv6
+                if isinstance(ip.ip, str):
+                    if use_ipv4 and ip.ip != "127.0.0.1" and ipaddress.ip_address(ip.ip) not in _CGNAT:
+                        addresses.append(ip.ip)
+                elif use_ipv6 and ip.ip[0] != "::1" and ip.ip[2] == 0:
+                    addresses.append(ip.ip[0])
+    except Exception as e:
+        logger_obj = logging.getLogger(__name__)
+        logger_obj.debug("Error filtering host addresses, falling back to original: {}".format(e))
+
+    if addresses:
+        return addresses
+    return _original_get_host_addresses(use_ipv4, use_ipv6)
+
+
+if getattr(aioice.ice.get_host_addresses, "__name__", "") != "_filtered_get_host_addresses":
+    aioice.ice.get_host_addresses = _filtered_get_host_addresses
 
 
 class HLSHandler(BaseHTTPRequestHandler):
@@ -168,6 +224,8 @@ class SilenceAudioTrack(AudioStreamTrack):
 class WebRTCHandler:
     """Handles WebRTC connections for Somfy Protect cameras"""
 
+    _instances = set()
+
     def __init__(
         self,
         mqtt_client,
@@ -176,6 +234,7 @@ class WebRTCHandler:
         streaming_config=None,
         hls_host=DEFAULT_HLS_HOST,
         hls_port=DEFAULT_HLS_PORT,
+        webrtc_ip=None,
     ):
         """
         Initialize WebRTC handler
@@ -187,11 +246,14 @@ class WebRTCHandler:
             streaming_config: Streaming configuration ("mqtt", "go2rtc", etc.)
             hls_host: Address the HLS server binds to
             hls_port: Port the HLS server binds to
+            webrtc_ip: Optional forced local IP for WebRTC candidates
         """
         self.mqtt_client = mqtt_client
         self.mqtt_config = mqtt_config
         self.send_websocket = send_websocket_callback
         self.streaming_config = streaming_config
+        self.webrtc_ip = webrtc_ip
+        self.__class__._instances.add(self)
         self.peer_connections = {}
         self.device_sessions = {}
         self._offer_locks = {}
@@ -209,6 +271,7 @@ class WebRTCHandler:
         # HLS HTTP server for go2rtc
         self.hls_muxers = {}  # Store HLS muxers per device_id
         self.hls_segments = {}  # Store HLS segments and playlists per device_id
+        self.device_segment_indices = {}  # Persistent segment index per device across reconnections
         self.hls_server = None
         self.hls_host = hls_host
         self.hls_port = hls_port
@@ -406,12 +469,7 @@ class WebRTCHandler:
             LOGGER.info("Connection state is {}".format(pc.connectionState))
             if pc.connectionState == "connected":
                 LOGGER.info("WebRTC connection established")
-                for transceiver in pc.transceivers:
-                    if transceiver.kind == "video" and transceiver.receiver.track is not None:
-                        try:
-                            await transceiver.receiver._send_pli(transceiver.receiver.track.ssrc)
-                        except Exception as e:
-                            LOGGER.debug("Initial PLI send skipped: {}".format(e))
+                await self._request_keyframe(pc)
             elif pc.connectionState == "failed":
                 LOGGER.error("WebRTC connection failed")
                 await self.close_session(session_id)
@@ -685,6 +743,19 @@ class WebRTCHandler:
         except (AssertionError, TypeError, ValueError, RuntimeError) as e:
             LOGGER.error(f"Failed to add remote ICE candidate: {e}")
 
+    @staticmethod
+    async def _request_keyframe(pc) -> None:
+        """Send a PLI for every video SSRC received recently."""
+        for transceiver in pc.getTransceivers():
+            if transceiver.kind != "video":
+                continue
+            receiver = transceiver.receiver
+            for source in receiver.getSynchronizationSources():
+                try:
+                    await receiver._send_rtcp_pli(source.source)  # pylint: disable=protected-access
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    LOGGER.debug("PLI send skipped: {}".format(e))
+
     async def close_session(self, session_id):
         """
         Close WebRTC session and cleanup
@@ -712,6 +783,7 @@ class WebRTCHandler:
         Cleanup all WebRTC resources - peer connections, tasks, HLS server, etc.
         Should be called when shutting down the handler.
         """
+        self.__class__._instances.discard(self)
         LOGGER.info("Starting WebRTC handler cleanup...")
         offer_tasks = list(self._offer_tasks.values())
         for task in offer_tasks:
@@ -853,6 +925,7 @@ class WebRTCHandler:
             "playlist": b"",
         }
 
+        starting_index = self.device_segment_indices.get(device_id, 0)
         self.hls_muxers[device_id] = {
             "temp_dir": temp_dir,
             "video_track": None,
@@ -864,7 +937,7 @@ class WebRTCHandler:
             "audio_stream": None,
             "video_info": None,
             "audio_info": None,
-            "segment_index": 0,
+            "segment_index": starting_index,
             "segment_start_time": None,
             "current_segment_path": None,
             "frame_count": 0,
@@ -1018,6 +1091,12 @@ class WebRTCHandler:
                 elapsed = time.time() - wait_start
                 if elapsed > HLS_TRACK_WAIT_SECONDS:
                     LOGGER.error("[TRACKS] Timeout waiting for video track (>{:.1f}s), aborting muxer".format(elapsed))
+                    session_id = self.device_sessions.get(device_id)
+                    if session_id:
+                        # Separate task: close_session cancels this muxer task and awaits it
+                        task = asyncio.create_task(self.close_session(session_id))
+                        self.active_tasks.add(task)
+                        task.add_done_callback(self.active_tasks.discard)
                     return
                 await asyncio.sleep(0.1)
 
@@ -1287,6 +1366,7 @@ class WebRTCHandler:
         muxer["current_segment_path"] = segment_path
         muxer["segment_start_time"] = time.time()
         muxer["segment_index"] += 1
+        self.device_segment_indices[device_id] = muxer["segment_index"]
         muxer["frame_count"] = 0
 
     async def _close_hls_segment(self, device_id):
