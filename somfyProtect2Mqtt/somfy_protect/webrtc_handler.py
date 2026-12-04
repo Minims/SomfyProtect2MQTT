@@ -68,6 +68,7 @@ def _filtered_get_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
                 v in name
                 for v in (
                     "docker",
+                    "hassio",
                     "veth",
                     "br-",
                     "tailscale",
