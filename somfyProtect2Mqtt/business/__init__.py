@@ -692,7 +692,11 @@ def update_devices_status(
                         )
 
                     if "videophone" in device_type:
-                        events = api.get_device_events(site_id=site_id, device_id=device.id)
+                        try:
+                            events = api.get_device_events(site_id=site_id, device_id=device.id)
+                        except Exception as e:
+                            LOGGER.warning(f"Error fetching events for device {device.id}: {e}")
+                            events = []
                         if events:
                             for event in events:
                                 event_id = event.get("event_id") or "unknown"
