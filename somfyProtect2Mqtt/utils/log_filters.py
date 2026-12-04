@@ -6,7 +6,8 @@ import threading
 import time
 
 SECRET_PATTERNS = (
-    (re.compile(r"(access_token=)[^&\s'\"]+", re.IGNORECASE), r"\1****"),
+    # access_token=/refresh_token= in URLs and bodies, and 'access_token': '...' in dict/JSON dumps
+    (re.compile(r"((?:access|refresh)_token['\"]?\s*[=:]\s*['\"]?)[^&\s'\",}]+", re.IGNORECASE), r"\1****"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), r"\1****"),
 )
 
