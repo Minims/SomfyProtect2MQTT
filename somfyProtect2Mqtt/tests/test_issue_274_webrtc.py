@@ -98,6 +98,27 @@ class TestStopWebrtcStream:
         # Should NOT call action_device for WebRTC
         api.action_device.assert_not_called()
 
+    def test_handle_action_stream_stop_videophone(self):
+        """Issue #300: videophones (video_backend None) must also stop the WebRTC reconnect loop."""
+        from business.mqtt import MqttContext, _handle_action
+
+        ws_client = MagicMock()
+        mqtt_client = MagicMock()
+        mqtt_client.websocket_client = ws_client
+        api = MagicMock()
+        api.get_device.return_value = SimpleNamespace(video_backend=None)
+        context = MqttContext(
+            api=api,
+            mqtt_client=mqtt_client,
+            mqtt_config={"topic_prefix": "test"},
+            topic_parts=["somfyProtect2mqtt", "site1", "vp1", "command"],
+        )
+
+        with patch("business.mqtt.threading.Timer"):
+            assert _handle_action("stream_stop", context) is True
+        ws_client.stop_webrtc_stream.assert_called_once_with("site1", "vp1")
+        api.action_device.assert_called_once_with(site_id="site1", device_id="vp1", action="stream_stop")
+
 
 class TestHlsSegmentIndexContinuity:
     """HLS segment index must continue monotonically across reconnections."""
