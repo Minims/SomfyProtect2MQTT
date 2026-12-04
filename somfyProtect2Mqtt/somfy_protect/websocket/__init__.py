@@ -74,6 +74,7 @@ class SomfyProtectWebsocket:
         self._webrtc_reconnect_tasks = {}
         self._webrtc_reconnect_attempts = {}
         self._webrtc_session_started = {}
+        self._webrtc_video_sessions = set()
         self._close_lock = threading.Lock()
         self._closing = False
         self._io_queue = queue.Queue(maxsize=SNAPSHOT_QUEUE_MAXSIZE)
@@ -90,6 +91,7 @@ class SomfyProtectWebsocket:
             hls_host=self.hls_host,
             hls_port=self.hls_port,
             webrtc_ip=self.webrtc_ip,
+            on_video_received=self._mark_webrtc_video_received,
         )
 
         # Create a dedicated event loop for async operations in a separate thread
@@ -258,7 +260,12 @@ class SomfyProtectWebsocket:
         if self._webrtc_reconnect_tasks:
             await asyncio.gather(*self._webrtc_reconnect_tasks.values(), return_exceptions=True)
         self._webrtc_reconnect_tasks.clear()
+        self._webrtc_video_sessions.clear()
         await self.webrtc_handler.cleanup()
+
+    def _mark_webrtc_video_received(self, session_id: str) -> None:
+        """Record that a WebRTC session produced playable video."""
+        self._webrtc_video_sessions.add(session_id)
 
     def start_webrtc_stream(self, site_id: str, device_id: str, session_id: str | None = None):
         """Start a WebRTC video stream session"""
@@ -283,10 +290,12 @@ class SomfyProtectWebsocket:
         if session_id:
             self._owned_webrtc_sessions.discard(session_id)
             self._webrtc_session_context.pop(session_id, None)
+            self._webrtc_video_sessions.discard(session_id)
             asyncio.run_coroutine_threadsafe(self.webrtc_handler.close_session(session_id), self.loop)
             LOGGER.info(f"Stopped WebRTC stream for device {device_id}, session {session_id}")
         # Cancel any pending reconnect
         self._webrtc_reconnect_attempts.pop(device_id, None)
+        self._webrtc_session_started.pop(device_id, None)
         task = self._webrtc_reconnect_tasks.pop(device_id, None)
         if task and not task.done():
             task.cancel()
@@ -419,6 +428,8 @@ class SomfyProtectWebsocket:
         LOGGER.info("WEBRTC HangUp: {}".format(message))
         session_id = message.get("session_id")
         context = self._webrtc_session_context.pop(session_id, None)
+        had_video = session_id in self._webrtc_video_sessions
+        self._webrtc_video_sessions.discard(session_id)
         if session_id not in self._owned_webrtc_sessions:
             return
         if context and self._webrtc_current_sessions.get(context[1]) != session_id:
@@ -431,9 +442,9 @@ class SomfyProtectWebsocket:
         await self.webrtc_handler.close_session(session_id)
         if context and self._webrtc_current_sessions.get(context[1]) == session_id:
             self._webrtc_current_sessions.pop(context[1], None)
-            # Only a session that streamed for a while earns a fresh retry budget
+            # Only a session that streamed video for long enough earns a fresh retry budget
             started = self._webrtc_session_started.pop(context[1], None)
-            if started is not None and time.monotonic() - started >= WEBRTC_STABLE_SECONDS:
+            if had_video and started is not None and time.monotonic() - started >= WEBRTC_STABLE_SECONDS:
                 self._webrtc_reconnect_attempts.pop(context[1], None)
             self._schedule_webrtc_reconnect(*context)
         elif context:
@@ -497,6 +508,9 @@ class SomfyProtectWebsocket:
             site_id = message.get("site_id")
             device_id = message.get("device_id")
             if site_id and device_id:
+                previous_session = self._webrtc_current_sessions.get(device_id)
+                if previous_session and previous_session != session_id:
+                    self._webrtc_video_sessions.discard(previous_session)
                 self._webrtc_session_context[session_id] = (site_id, device_id)
                 self._webrtc_current_sessions[device_id] = session_id
                 self._webrtc_session_started[device_id] = time.monotonic()
