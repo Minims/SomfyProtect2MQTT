@@ -5,7 +5,7 @@
 import logging
 
 from business import build_media_dedupe_key, update_visiophone_snapshot, write_to_media_folder
-from business.mqtt import mqtt_publish
+from business.mqtt import cache_device_state, get_cached_device_state, mqtt_publish
 
 LOGGER = logging.getLogger(__name__)
 
@@ -130,10 +130,13 @@ def device_doorlock_triggered(websocket_client, message: dict) -> None:
     door_lock_status = message.get("door_lock_status", "unknown")
     if door_lock_status and door_lock_status != "unknown":
         topic = f"{websocket_client.mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device_id}/state"
+        cached_state = get_cached_device_state(site_id, device_id)
+        cached_state["door_lock_state"] = str(door_lock_status)
+        cache_device_state(site_id, device_id, cached_state)
         mqtt_publish(
             mqtt_client=websocket_client.mqtt_client,
             topic=topic,
-            payload={"door_lock_state": door_lock_status},
+            payload=cached_state,
             retain=True,
         )
 
@@ -169,16 +172,19 @@ def device_status(websocket_client, message: dict) -> None:
         return
     pulse_motion_sensor(websocket_client, site_id, device_id)
 
-    # Publish telemetry fields present in the websocket message
+    # Publish telemetry fields present in the websocket message, merged with cached state
     telemetry_keys = ("battery_level", "rlink_quality", "temperature", "temperatureAt", "last_status_at")
     telemetry = {k: str(message[k]) for k in telemetry_keys if k in message}
     if telemetry:
         topic = (
             f"{websocket_client.mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}" f"/{site_id}/{device_id}/state"
         )
+        cached_state = get_cached_device_state(site_id, device_id)
+        cached_state.update(telemetry)
+        cache_device_state(site_id, device_id, cached_state)
         mqtt_publish(
             mqtt_client=websocket_client.mqtt_client,
             topic=topic,
-            payload=telemetry,
+            payload=cached_state,
             retain=True,
         )
