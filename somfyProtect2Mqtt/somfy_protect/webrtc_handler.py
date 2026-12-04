@@ -52,6 +52,7 @@ TURN_EXPIRY_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 
 _original_get_host_addresses = aioice.ice.get_host_addresses
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale & co
 
 
 def _filtered_get_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
@@ -82,19 +83,12 @@ def _filtered_get_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
             ):
                 continue
             for ip in adapter.ips:
-                ip_str = ip.ip if isinstance(ip.ip, str) else (ip.ip[0] if isinstance(ip.ip, tuple) else None)
-                if not ip_str or ip_str == "127.0.0.1" or ip_str.startswith("::"):
-                    continue
-                try:
-                    addr_obj = ipaddress.ip_address(ip_str)
-                    if addr_obj.version == 4:
-                        if ipaddress.IPv4Address("100.64.0.0") <= addr_obj <= ipaddress.IPv4Address("100.127.255.255"):
-                            continue
-                        if ipaddress.IPv4Address("172.17.0.0") <= addr_obj <= ipaddress.IPv4Address("172.31.255.255"):
-                            continue
-                    addresses.append(ip_str)
-                except ValueError:
-                    continue
+                # Same rules as aioice: honour flags, drop loopback and scoped (link-local) IPv6
+                if isinstance(ip.ip, str):
+                    if use_ipv4 and ip.ip != "127.0.0.1" and ipaddress.ip_address(ip.ip) not in _CGNAT:
+                        addresses.append(ip.ip)
+                elif use_ipv6 and ip.ip[0] != "::1" and ip.ip[2] == 0:
+                    addresses.append(ip.ip[0])
     except Exception as e:
         logger_obj = logging.getLogger(__name__)
         logger_obj.debug("Error filtering host addresses, falling back to original: {}".format(e))
