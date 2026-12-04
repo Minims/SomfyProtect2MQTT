@@ -31,6 +31,7 @@ def _fake_adapters(monkeypatch):
     adapters = [
         NS(name="eth0", ips=[NS(ip="172.20.0.5"), NS(ip=("2001:db8::1", 0, 0)), NS(ip=("fe80::1", 0, 2))]),
         NS(name="docker0", ips=[NS(ip="172.17.0.1")]),
+        NS(name="hassio", ips=[NS(ip="172.30.32.1")]),  # HA OS supervisor bridge (#297)
         NS(name="lo", ips=[NS(ip="127.0.0.1"), NS(ip=("::1", 0, 0))]),
         NS(name="eth1", ips=[NS(ip="100.100.1.1")]),
     ]
