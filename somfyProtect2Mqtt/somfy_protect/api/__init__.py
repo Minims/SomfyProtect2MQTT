@@ -9,7 +9,8 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from constants import REQUEST_TIMEOUT
-from requests import RequestException, Response
+from requests import Response
+from requests.exceptions import RequestException, SSLError
 from requests_oauthlib import OAuth2Session
 from somfy_protect.api.devices.category import Category
 from somfy_protect.api.model import AvailableStatus, Device, Site, User
@@ -101,10 +102,24 @@ class SomfyProtectApi:
 
         url = f"{base_url}{path}"
         kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+        if base_url == VIDEO_URL:
+            kwargs.setdefault("verify", False)
 
         start_time = time.monotonic()
         try:
             response, refreshed = self.sso.request(method, url, **kwargs)
+        except SSLError as exc:
+            if not kwargs.get("verify") is False:
+                LOGGER.warning("SSL verification failed for {}, retrying with verify=False: {}".format(_redact_url(url), exc))
+                kwargs["verify"] = False
+                try:
+                    response, refreshed = self.sso.request(method, url, **kwargs)
+                except RequestException as inner_exc:
+                    LOGGER.error("Request failed {} {}: {}".format(method.upper(), _redact_url(url), inner_exc))
+                    raise
+            else:
+                LOGGER.error("Request failed {} {}: {}".format(method.upper(), _redact_url(url), exc))
+                raise
         except RequestException as exc:
             LOGGER.error("Request failed {} {}: {}".format(method.upper(), _redact_url(url), exc))
             raise
