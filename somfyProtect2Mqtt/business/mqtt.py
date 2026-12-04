@@ -241,12 +241,14 @@ def _handle_action(text_payload, context: MqttContext) -> bool:
     if device_id:
         LOGGER.info(f"Message received for Site ID: {site_id}, Device ID: {device_id}, Action: {text_payload}")
         if text_payload == "stream_stop":
+            # Videophones stream over WebRTC with video_backend None (#300): always drop any
+            # local session and reconnect loop; it is a no-op when none exists.
+            ws_client = getattr(context.mqtt_client, "websocket_client", None)
+            if ws_client:
+                ws_client.stop_webrtc_stream(site_id, device_id)
             device = context.api.get_device(site_id=site_id, device_id=device_id)
             if device.video_backend == "webrtc":
-                ws_client = getattr(context.mqtt_client, "websocket_client", None)
-                if ws_client:
-                    ws_client.stop_webrtc_stream(site_id, device_id)
-                else:
+                if not ws_client:
                     LOGGER.warning(
                         "No websocket client available to stop WebRTC stream for device {}".format(device_id)
                     )
