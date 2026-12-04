@@ -67,3 +67,15 @@ def test_setup_logger_adds_redaction_filter(tmp_path):
         for handler in [h for h in root.handlers if isinstance(h, logging.FileHandler)]:
             handler.close()
             root.removeHandler(handler)
+
+
+def test_redact_refresh_token_in_body():
+    redacted = redact_secrets(f"grant_type=refresh_token&refresh_token={TOKEN}&client_id=x")
+    assert redacted == "grant_type=refresh_token&refresh_token=****&client_id=x"
+
+
+def test_redact_token_dict_repr():
+    redacted = redact_secrets(f"Obtained token {{'access_token': '{TOKEN}', 'refresh_token': \"{TOKEN}\", 'expires_in': 3600}}.")
+    assert TOKEN not in redacted
+    assert "'access_token': '****'" in redacted
+    assert "'expires_in': 3600" in redacted
