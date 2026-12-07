@@ -240,24 +240,32 @@ def _handle_action(text_payload, context: MqttContext) -> bool:
     device_id = context.topic_parts[2]
     if device_id:
         LOGGER.info(f"Message received for Site ID: {site_id}, Device ID: {device_id}, Action: {text_payload}")
-        if text_payload == "stream_stop":
-            # Videophones stream over WebRTC with video_backend None (#300): always drop any
-            # local session and reconnect loop; it is a no-op when none exists.
-            ws_client = getattr(context.mqtt_client, "websocket_client", None)
-            if ws_client:
+        request_id = None
+        ws_client = None
+        if text_payload in ("stream_start", "stream_stop"):
+            ws_client = getattr(context.mqtt_client, "websocket_state", None) or getattr(
+                context.mqtt_client, "websocket_client", None
+            )
+            if text_payload == "stream_stop" and ws_client:
+                # Videophones with an unset backend can also have a WebRTC stream.
                 ws_client.stop_webrtc_stream(site_id, device_id)
             device = context.api.get_device(site_id=site_id, device_id=device_id)
-            if device.video_backend == "webrtc":
+            if text_payload == "stream_stop" and device.video_backend == "webrtc":
                 if not ws_client:
-                    LOGGER.warning(
-                        "No websocket client available to stop WebRTC stream for device {}".format(device_id)
-                    )
+                    LOGGER.warning(f"No websocket client available to stop WebRTC stream for device {device_id}")
                 return True
-        action_device = context.api.action_device(
-            site_id=site_id,
-            device_id=device_id,
-            action=text_payload,
-        )
+            if text_payload == "stream_start" and ws_client and device.video_backend in ("webrtc", None):
+                request_id = ws_client.start_webrtc_stream(site_id, device_id, use_rest=True)
+        try:
+            action_device = context.api.action_device(
+                site_id=site_id,
+                device_id=device_id,
+                action=text_payload,
+            )
+        except Exception:
+            if request_id:
+                ws_client.cancel_webrtc_request(site_id, device_id, request_id)
+            raise
         LOGGER.debug(action_device)
         threading.Timer(
             1.0,

@@ -48,42 +48,12 @@ class TestSdpProfileLevelId:
 class TestStopWebrtcStream:
     """stream_stop for WebRTC backend should close session and cancel reconnect."""
 
-    def test_stop_webrtc_stream(self):
-        with patch.dict(sys.modules, {"cv2": ModuleType("cv2")}):
-            from somfy_protect.websocket import SomfyProtectWebsocket
-
-        sso = MagicMock()
-        config = {"mqtt": {"topic_prefix": "test"}}
-        instance = SomfyProtectWebsocket(sso, config, None, None)
-
-        # Simulate an active session
-        loop = asyncio.new_event_loop()
-        instance.loop = loop
-        instance._webrtc_current_sessions["cam1"] = "SESSION1"
-        instance._owned_webrtc_sessions.add("SESSION1")
-        instance._webrtc_session_context["SESSION1"] = ("site1", "cam1")
-        instance._webrtc_reconnect_attempts["cam1"] = 1
-        instance._webrtc_session_started["cam1"] = 100.0
-        instance._webrtc_video_sessions.add("SESSION1")
-
-        mock_future = MagicMock()
-        with patch("asyncio.run_coroutine_threadsafe", return_value=mock_future):
-            instance.stop_webrtc_stream("site1", "cam1")
-
-        assert "cam1" not in instance._webrtc_current_sessions
-        assert "SESSION1" not in instance._owned_webrtc_sessions
-        assert "cam1" not in instance._webrtc_reconnect_attempts
-        assert "cam1" not in instance._webrtc_session_started
-        assert "SESSION1" not in instance._webrtc_video_sessions
-        loop.close()
-
     def test_handle_action_stream_stop_webrtc(self):
         """_handle_action should call stop_webrtc_stream for WebRTC devices."""
         from business.mqtt import MqttContext, _handle_action
 
         ws_client = MagicMock()
-        mqtt_client = MagicMock()
-        mqtt_client.websocket_client = ws_client
+        mqtt_client = SimpleNamespace(websocket_client=ws_client)
 
         device = SimpleNamespace(video_backend="webrtc")
         api = MagicMock()
@@ -107,8 +77,7 @@ class TestStopWebrtcStream:
         from business.mqtt import MqttContext, _handle_action
 
         ws_client = MagicMock()
-        mqtt_client = MagicMock()
-        mqtt_client.websocket_client = ws_client
+        mqtt_client = SimpleNamespace(websocket_client=ws_client)
         api = MagicMock()
         api.get_device.return_value = SimpleNamespace(video_backend=None)
         context = MqttContext(
@@ -165,34 +134,3 @@ class TestHlsSegmentIndexContinuity:
                 new_index = expected_index + 15
                 handler.hls_muxers[device_id]["segment_index"] = new_index
                 handler.device_segment_indices[device_id] = new_index
-
-
-class TestFastReconnectBackoff:
-    """Verify fast backoff timing for WebRTC outdoor camera reconnections."""
-
-    def test_fast_reconnect_delays(self):
-        with patch.dict(sys.modules, {"cv2": ModuleType("cv2")}):
-            from somfy_protect.websocket import SomfyProtectWebsocket
-
-        sso = MagicMock()
-        config = {"mqtt": {"topic_prefix": "test"}}
-        client = SomfyProtectWebsocket(sso, config, None, None)
-
-        loop = asyncio.new_event_loop()
-        client.loop = loop
-        client._webrtc_session_context["SESSION1"] = ("site1", "cam1")
-        client.start_webrtc_stream = MagicMock(return_value="SESSION2")
-
-        delays = []
-
-        async def fake_sleep(delay):
-            delays.append(delay)
-
-        async def scenario():
-            with patch("somfy_protect.websocket.asyncio.sleep", fake_sleep):
-                for _ in range(3):
-                    await client._reconnect_webrtc_stream("site1", "cam1")
-
-        asyncio.run(scenario())
-        assert delays == [1, 2, 5]
-        loop.close()

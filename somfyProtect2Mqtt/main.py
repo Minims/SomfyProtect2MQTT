@@ -12,14 +12,16 @@ from business.availability import report_api_failure
 from constants import WEBSOCKET_RECONNECT
 from exceptions import SomfyProtectInitError
 from mqtt import init_mqtt
+from oauthlib.oauth2 import OAuth2Error
 from requests.exceptions import JSONDecodeError
 from somfy_protect.api import SomfyProtectApi
 from somfy_protect.sso import init_sso
 from somfy_protect.websocket import SomfyProtectWebsocket
+from somfy_protect.websocket.state import WebsocketState
 from somfy_protect_2_mqtt import SomfyProtect2Mqtt
 from utils import read_config_file, setup_logger
 
-VERSION = "2026.12.2"
+VERSION = "2026.12.3a"
 LOGGER = logging.getLogger(__name__)
 
 # Global flag for shutdown
@@ -65,17 +67,17 @@ def somfy_protect_wss_loop(sso, debug, config, mqtt_client, api, ws_state):
     """SomfyProtect WSS Loop"""
     websocket_client = None
     try:
-        websocket_client = SomfyProtectWebsocket(sso=sso, debug=debug, config=config, mqtt_client=mqtt_client, api=api)
-        mqtt_client.websocket_client = websocket_client
-        ws_state["instance"] = websocket_client
-        websocket_client.run_forever()
-    except (OSError, RuntimeError) as e:
+        websocket_client = SomfyProtectWebsocket(
+            sso=sso, debug=debug, config=config, mqtt_client=mqtt_client, api=api, ws_state=ws_state
+        )
+        if ws_state.attach(websocket_client):
+            websocket_client.run_forever()
+    except (OAuth2Error, OSError, RuntimeError, ValueError) as e:
         if not shutdown_event.is_set():
-            LOGGER.exception(f"WebSocket loop stopped unexpectedly: {e}")
+            LOGGER.error(f"WebSocket loop stopped unexpectedly ({type(e).__name__})")
     finally:
         if websocket_client:
             websocket_client.close()
-        ws_state["instance"] = None
 
 
 def _start_wss_thread(sso, debug, config, mqtt_client, api, ws_state):
@@ -132,7 +134,8 @@ if __name__ == "__main__":
 
     p1 = None
     p2 = None
-    websocket_state = {"instance": None}
+    websocket_state = WebsocketState(MQTT_CLIENT)
+    MQTT_CLIENT.websocket_state = websocket_state
     API_RESTART_BACKOFF = 5.0
 
     try:
@@ -154,49 +157,31 @@ if __name__ == "__main__":
         last_wss_restart = time.monotonic()
         last_api_restart = time.monotonic()
         while not shutdown_event.wait(1):
-            if not p2.is_alive():
-                now = time.monotonic()
-                elapsed = now - last_wss_restart
-                delay = max(0.0, WEBSOCKET_RECONNECT - elapsed)
-                if delay > 0:
-                    LOGGER.info(f"WebSocket restart delayed by {delay:.1f}s")
-                    if shutdown_event.wait(delay):
-                        break
-                LOGGER.warning("Websocket is DEAD, restarting")
-                p2 = _start_wss_thread(
-                    SSO,
-                    DEBUG,
-                    CONFIG,
-                    MQTT_CLIENT,
-                    API,
-                    websocket_state,
-                )
-                p2.start()
-                last_wss_restart = time.monotonic()
+            recovery = websocket_state.reserve_recovery()
+            if recovery is not None:
+                recovery.request_reconnect()
 
-            if not p1.is_alive():
-                now = time.monotonic()
-                elapsed = now - last_api_restart
-                delay = max(0.0, API_RESTART_BACKOFF - elapsed)
-                if delay > 0:
-                    LOGGER.info(f"API restart delayed by {delay:.1f}s")
-                    if shutdown_event.wait(delay):
-                        break
-                LOGGER.warning("API is DEAD, restarting")
-                p1 = _start_api_thread(
-                    CONFIG,
-                    MQTT_CLIENT,
-                    API,
-                )
+            now = time.monotonic()
+            if not p2.is_alive() and now - last_wss_restart >= WEBSOCKET_RECONNECT:
+                LOGGER.warning("WebSocket loop stopped, restarting")
+                p2 = _start_wss_thread(SSO, DEBUG, CONFIG, MQTT_CLIENT, API, websocket_state)
+                p2.start()
+                last_wss_restart = now
+
+            if not p1.is_alive() and now - last_api_restart >= API_RESTART_BACKOFF:
+                LOGGER.warning("API loop stopped, restarting")
+                p1 = _start_api_thread(CONFIG, MQTT_CLIENT, API)
                 p1.start()
-                last_api_restart = time.monotonic()
+                last_api_restart = now
 
         LOGGER.info("Shutdown requested, stopping threads...")
     except (OSError, RuntimeError, ValueError) as e:
         LOGGER.exception(f"Force stopping application {e}")
     finally:
         shutdown_event.set()
-        active_websocket = websocket_state.get("instance")
+        with websocket_state.lock:
+            websocket_state.stopping = True
+            active_websocket = websocket_state.instance
         if active_websocket:
             active_websocket.close()
 
@@ -205,5 +190,7 @@ if __name__ == "__main__":
         if p2 and p2.is_alive():
             p2.join(timeout=10)
 
+        if websocket_state.hls_cache is not None:
+            websocket_state.hls_cache.close()
         MQTT_CLIENT.shutdown()
         LOGGER.info("Application stopped")
