@@ -306,12 +306,16 @@ class SomfyProtectSso:
 
         raise MissingTokenError(description="Missing access token parameter.")
 
-    def _refresh_tokens_locked(self) -> Dict[str, Any]:
+    def _refresh_tokens_locked(self, rejected_access_token: str | None = None) -> Dict[str, Any]:
         LOGGER.info("Refreshing Token")
         try:
             token = None
             for attempt in range(2):
                 self._wait_for_rate_limit_reset_locked()
+                if rejected_access_token is not None:
+                    current = self._oauth.token or {}
+                    if current.get("access_token") and current["access_token"] != rejected_access_token:
+                        return dict(current)
                 try:
                     token = self._oauth.refresh_token(SOMFY_PROTECT_TOKEN)
                     break
@@ -353,6 +357,18 @@ class SomfyProtectSso:
         """
         with self._oauth_lock:
             return self._refresh_tokens_locked()
+
+    def refresh_rejected_token(self, rejected_access_token: str) -> Dict[str, Any]:
+        """Refresh only if the WebSocket rejected the token still in use.
+
+        Args:
+            rejected_access_token (str): Access token used by the rejected connection.
+
+        Returns:
+            Dict[str, Any]: Current token, refreshed over the network when needed.
+        """
+        with self._oauth_lock:
+            return self._refresh_tokens_locked(rejected_access_token)
 
 
 def init_sso(config: dict, config_file: str | None = None) -> Optional[SomfyProtectSso]:

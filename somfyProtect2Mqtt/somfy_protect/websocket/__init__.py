@@ -17,7 +17,6 @@ from constants import (
     WEBSOCKET_IDLE_CLOSE_SECONDS,
     WEBSOCKET_PING_INTERVAL,
     WEBSOCKET_PING_TIMEOUT,
-    WEBSOCKET_RECONNECT,
     WEBSOCKET_TIMEOUT,
 )
 from mqtt import MQTTClient
@@ -28,8 +27,10 @@ from somfy_protect.webrtc_handler import DEFAULT_HLS_HOST, DEFAULT_HLS_PORT, Web
 from somfy_protect.websocket.handlers import alarm as alarm_handlers
 from somfy_protect.websocket.handlers import device as device_handlers
 from somfy_protect.websocket.handlers import video as video_handlers
+from somfy_protect.websocket.state import WebsocketState
 from websocket import WebSocketApp
 
+WEBSOCKET_READY_TIMEOUT = 15
 WEBSOCKET = "wss://websocket.myfox.io/events/websocket?token="
 WEBSOCKET_SENSITIVE_KEYS = {
     "video.webrtc.offer",
@@ -44,7 +45,9 @@ WEBSOCKET_SENSITIVE_KEYS = {
 
 LOGGER = logging.getLogger(__name__)
 # A session must last this long before its retry budget is reset
-WEBRTC_STABLE_SECONDS = 60
+WEBRTC_STABLE_SECONDS = 45
+WEBRTC_SIGNALING_TIMEOUT = 15
+WEBRTC_RETRY_DELAYS = (1, 2, 5)
 
 
 class SomfyProtectWebsocket:
@@ -57,6 +60,7 @@ class SomfyProtectWebsocket:
         mqtt_client: MQTTClient,
         api: SomfyProtectApi,
         debug: bool = False,
+        ws_state: WebsocketState | None = None,
     ):
         self.mqtt_client = mqtt_client
         self.mqtt_config = config.get("mqtt")
@@ -66,13 +70,22 @@ class SomfyProtectWebsocket:
         self.webrtc_ip = config.get("webrtc_ip")
         self.api = api
         self.sso = sso
+        self.ws_state = ws_state
+        self.token = self._load_token()
+        self._ready = False
+        self._ready_timeout = None
+        self._disconnect_requested = False
         self.last_message_at = time.time()
         self._owned_webrtc_sessions = set()
-        self._requested_webrtc_sessions = set()
+        self._requested_webrtc_sessions = {}
+        self._webrtc_ambiguous_rest = ws_state.ambiguous_rest if ws_state is not None else set()
+        self._webrtc_intents = {}
         self._webrtc_session_context = {}
         self._webrtc_current_sessions = {}
         self._webrtc_reconnect_tasks = {}
-        self._webrtc_reconnect_attempts = {}
+        self._webrtc_reconnect_attempts = ws_state.attempts if ws_state is not None else {}
+        self._webrtc_signaling_timers = {}
+        self._webrtc_close_tasks = set()
         self._webrtc_session_started = {}
         self._webrtc_video_sessions = set()
         self._close_lock = threading.Lock()
@@ -80,7 +93,6 @@ class SomfyProtectWebsocket:
         self._io_queue = queue.Queue(maxsize=SNAPSHOT_QUEUE_MAXSIZE)
         self._io_worker_stop = threading.Event()
         self._io_worker = threading.Thread(target=self._io_worker_loop, daemon=True)
-        self._io_worker.start()
 
         # Initialize WebRTC handler
         self.webrtc_handler = WebRTCHandler(
@@ -92,18 +104,16 @@ class SomfyProtectWebsocket:
             hls_port=self.hls_port,
             webrtc_ip=self.webrtc_ip,
             on_video_received=self._mark_webrtc_video_received,
+            hls_cache=ws_state.hls_cache if ws_state is not None else None,
+            on_session_failed=self._on_session_failed,
         )
 
         # Create a dedicated event loop for async operations in a separate thread
         self.loop = asyncio.new_event_loop()
 
         self.loop_thread = threading.Thread(target=self._run_event_loop, daemon=True)
-        self.loop_thread.start()
-
         if debug:
-            websocket.enableTrace(True)
-            LOGGER.debug("Opening websocket connection to {}".format(WEBSOCKET))
-        self.token = self._load_token()
+            LOGGER.debug("Opening websocket connection")
         websocket.setdefaulttimeout(WEBSOCKET_TIMEOUT)
         self._websocket = WebSocketApp(
             f"{WEBSOCKET}{self.token.get('access_token')}",
@@ -114,6 +124,10 @@ class SomfyProtectWebsocket:
             on_ping=self._on_ping,
             on_pong=self._on_pong,
         )
+        if ws_state is not None:
+            ws_state.hls_cache = self.webrtc_handler.hls_cache
+        self._io_worker.start()
+        self.loop_thread.start()
 
     def _run_event_loop(self):
         """Run and drain the event loop in its owning thread."""
@@ -132,17 +146,24 @@ class SomfyProtectWebsocket:
             LOGGER.info("Event loop closed successfully")
 
     def _load_token(self) -> dict:
-        token = self.sso.get_token() or read_token_from_file(self.sso.token_cache_path)
+        if self.ws_state is not None and self.ws_state.rejected_access_token is not None:
+            token = self.sso.refresh_rejected_token(self.ws_state.rejected_access_token)
+            self.ws_state.rejected_access_token = None
+        else:
+            token = self.sso.get_token() or read_token_from_file(self.sso.token_cache_path)
         if token and token.get("access_token"):
             if self._is_token_expired(token):
-                LOGGER.info("Websocket token expired, refreshing")
-                token = self.sso.refresh_tokens()
-            return token
+                LOGGER.info("WebSocket token expired, refreshing")
+                token = self.sso.refresh_rejected_token(token["access_token"])
+            if token and token.get("access_token"):
+                return token
         try:
             token = self.sso.request_token()
         except MissingTokenError as e:
             LOGGER.error("Unable to request access token: {}".format(e))
             raise
+        if not token.get("access_token"):
+            raise MissingTokenError(description="Missing WebSocket access token.")
         if self.sso.token_updater is not None:
             self.sso.token_updater(token)
         self.sso.set_token(token)
@@ -200,19 +221,20 @@ class SomfyProtectWebsocket:
     def _log_message_processing_error(future):
         try:
             future.result()
-        except CancelledError:
-            LOGGER.debug("Websocket message processing cancelled during shutdown")
-        except (RuntimeError, ValueError) as e:
-            LOGGER.error("Error while processing websocket message: {}".format(e))
+        except CancelledError, asyncio.CancelledError:
+            LOGGER.debug("Websocket work cancelled")
+        except Exception as e:
+            LOGGER.error(f"Error while processing websocket work: {type(e).__name__}")
 
     def run_forever(self):
         """Run Forever Loop"""
         LOGGER.info("Running Forever")
+        if self._disconnect_requested or self._closing:
+            return
         self._websocket.run_forever(
-            # dispatcher=rel,
             ping_timeout=WEBSOCKET_PING_TIMEOUT,
             ping_interval=WEBSOCKET_PING_INTERVAL,
-            reconnect=WEBSOCKET_RECONNECT,
+            reconnect=0,
             sslopt={"cert_reqs": ssl.CERT_NONE},
         )
 
@@ -222,6 +244,8 @@ class SomfyProtectWebsocket:
             if self._closing:
                 return
             self._closing = True
+        if self.ws_state is not None:
+            self.ws_state.detach(self)
         LOGGER.info("WebSocket Close")
 
         self._io_worker_stop.set()
@@ -231,8 +255,7 @@ class SomfyProtectWebsocket:
             pass
 
         # Close websocket connection
-        if self._websocket:
-            self._websocket.close()
+        self.request_reconnect()
 
         # Cleanup WebRTC resources
         if hasattr(self, "webrtc_handler") and self.webrtc_handler:
@@ -252,53 +275,182 @@ class SomfyProtectWebsocket:
         self.loop_thread.join(timeout=5)
         if self.loop_thread.is_alive():
             LOGGER.warning("WebSocket event loop is still shutting down")
+        self._io_worker.join(timeout=1)
 
     async def _cleanup_webrtc_resources(self):
-        """Cancel recovery tasks before releasing WebRTC resources."""
-        for task in self._webrtc_reconnect_tasks.values():
+        """Cancel recovery work before releasing WebRTC resources."""
+        for timer in self._webrtc_signaling_timers.values():
+            timer.cancel()
+        self._webrtc_signaling_timers.clear()
+        tasks = list(self._webrtc_reconnect_tasks.values())
+        for task in tasks:
             task.cancel()
-        if self._webrtc_reconnect_tasks:
-            await asyncio.gather(*self._webrtc_reconnect_tasks.values(), return_exceptions=True)
+        await asyncio.gather(*tasks, *self._webrtc_close_tasks, return_exceptions=True)
         self._webrtc_reconnect_tasks.clear()
+        self._requested_webrtc_sessions.clear()
+        self._owned_webrtc_sessions.clear()
+        self._webrtc_current_sessions.clear()
+        self._webrtc_session_context.clear()
+        self._webrtc_session_started.clear()
         self._webrtc_video_sessions.clear()
-        await self.webrtc_handler.cleanup()
+        if self.ws_state is None:
+            await self.webrtc_handler.cleanup()
+        else:
+            await self.webrtc_handler.cleanup(preserve_hls=True)
 
     def _mark_webrtc_video_received(self, session_id: str) -> None:
-        """Record that a WebRTC session produced playable video."""
-        self._webrtc_video_sessions.add(session_id)
+        """Record that a WebRTC session produced video."""
+        context = self._current_webrtc_context(session_id)
+        if context:
+            self._webrtc_video_sessions.add(session_id)
+            if self.ws_state is not None:
+                self.ws_state.record_video(self, context)
 
-    def start_webrtc_stream(self, site_id: str, device_id: str, session_id: str | None = None):
-        """Start a WebRTC video stream session"""
-        if not session_id:
-            session_id = str(uuid.uuid4()).replace("-", "").upper()
+    def _submit_webrtc(self, callback, *args):
+        with self._close_lock:
+            if not self._closing:
+                self.loop.call_soon_threadsafe(callback, *args)
 
-        message = {
-            "site_id": site_id,
-            "forward": True,
-            "device_id": device_id,
-            "key": "video.webrtc.start",
-            "session_id": session_id,
-        }
-        self._requested_webrtc_sessions.add(session_id)
-        self.send_websocket_message(message)
-        LOGGER.info("Sent video.webrtc.start for device {}, session {}".format(device_id, session_id))
-        return session_id
+    def start_webrtc_stream(self, site_id: str, device_id: str, session_id: str | None = None, *, use_rest=False):
+        """Register a WebRTC request before the corresponding signaling or REST action."""
+        if self.ws_state is not None:
+            return self.ws_state.start_webrtc_stream(site_id, device_id, session_id, use_rest=use_rest)
+        request_id = session_id or uuid.uuid4().hex.upper()
+        self._submit_webrtc(self._start_webrtc_stream, site_id, device_id, request_id, use_rest)
+        return request_id
 
     def stop_webrtc_stream(self, site_id: str, device_id: str):
-        """Stop a WebRTC video stream and cancel reconnect for a device."""
-        session_id = self._webrtc_current_sessions.pop(device_id, None)
+        """Stop a WebRTC stream, including requests and recovery in progress."""
+        if self.ws_state is not None:
+            self.ws_state.stop_webrtc_stream(site_id, device_id)
+            return
+        self._submit_webrtc(self._stop_webrtc_stream, site_id, device_id)
+
+    def cancel_webrtc_request(self, site_id: str, device_id: str, request_id: str):
+        """Roll back an unsuccessful REST action for the matching generation."""
+        if self.ws_state is not None:
+            self.ws_state.cancel_webrtc_request(site_id, device_id, request_id)
+            return
+        self._submit_webrtc(self._cancel_webrtc_request, site_id, device_id, request_id)
+
+    def _start_webrtc_stream(self, site_id, device_id, request_id, allow_null=False):
+        context = site_id, device_id
+        if self._webrtc_intents.get(context) == request_id:
+            return
+        self._stop_webrtc_stream(site_id, device_id)
+        self._webrtc_intents[context] = request_id
+        if allow_null and self.ws_state is None:
+            allow_null = context not in self._webrtc_ambiguous_rest
+            self._webrtc_ambiguous_rest.add(context)
+        self._begin_webrtc_request(context, request_id, allow_null=allow_null)
+
+    def _stop_webrtc_stream(self, site_id, device_id):
+        context = site_id, device_id
+        self._webrtc_intents.pop(context, None)
+        if self.ws_state is None:
+            self._webrtc_reconnect_attempts.pop(context, None)
+        self._requested_webrtc_sessions.pop(context, None)
+        self._cancel_webrtc_signaling_timer(context)
+        retry = self._webrtc_reconnect_tasks.pop(context, None)
+        if retry is not None:
+            retry.cancel()
+        session_id = self._webrtc_current_sessions.get(context)
         if session_id:
-            self._owned_webrtc_sessions.discard(session_id)
-            self._webrtc_session_context.pop(session_id, None)
-            self._webrtc_video_sessions.discard(session_id)
-            asyncio.run_coroutine_threadsafe(self.webrtc_handler.close_session(session_id), self.loop)
-            LOGGER.info(f"Stopped WebRTC stream for device {device_id}, session {session_id}")
-        # Cancel any pending reconnect
-        self._webrtc_reconnect_attempts.pop(device_id, None)
-        self._webrtc_session_started.pop(device_id, None)
-        task = self._webrtc_reconnect_tasks.pop(device_id, None)
-        if task and not task.done():
-            task.cancel()
+            self._detach_webrtc_session(session_id)
+            self._close_webrtc_peer(session_id)
+            self.send_websocket_message(
+                {
+                    "key": "video.webrtc.hang_up",
+                    "forward": True,
+                    "site_id": site_id,
+                    "device_id": device_id,
+                    "session_id": session_id,
+                }
+            )
+
+    def _cancel_webrtc_request(self, site_id, device_id, request_id):
+        if self._webrtc_intents.get((site_id, device_id)) == request_id:
+            self._stop_webrtc_stream(site_id, device_id)
+
+    def _webrtc_intent_is_current(self, context):
+        generation = self._webrtc_intents.get(context)
+        if generation is None or self._closing:
+            return False
+        state = self.ws_state
+        if state is None:
+            return True
+        with state.lock:
+            return (
+                state.instance is self and state.intents.get(context) == generation and context not in state.suspended
+            )
+
+    def _replay_webrtc_intents(self):
+        state = self.ws_state
+        if state is not None:
+            with state.lock:
+                if state.instance is not self:
+                    return
+                intents = dict(state.intents)
+            for context, generation in intents.items():
+                if self._webrtc_intents.get(context) != generation:
+                    self._stop_webrtc_stream(*context)
+                    self._webrtc_intents[context] = generation
+        for context in self._webrtc_intents:
+            if (
+                context not in self._webrtc_current_sessions
+                and context not in self._requested_webrtc_sessions
+                and context not in self._webrtc_reconnect_tasks
+                and self._webrtc_reconnect_attempts.get(context, 0) < len(WEBRTC_RETRY_DELAYS)
+            ):
+                self._begin_webrtc_request(context, uuid.uuid4().hex.upper())
+
+    def _begin_webrtc_request(self, context, request_id, *, allow_null=False):
+        if not self._webrtc_intent_is_current(context) or (not self._ready and not allow_null):
+            return
+        self._requested_webrtc_sessions[context] = (request_id, allow_null)
+        LOGGER.debug(f"Waiting for WebRTC announcement for {context}")
+        if not allow_null:
+            site_id, device_id = context
+            if not self.send_websocket_message(
+                {
+                    "site_id": site_id,
+                    "forward": True,
+                    "device_id": device_id,
+                    "key": "video.webrtc.start",
+                    "session_id": request_id,
+                }
+            ):
+                self._webrtc_signaling_failed(context, "start send failed")
+                return
+            LOGGER.info(f"Sent video.webrtc.start for device {device_id}, request {request_id}")
+        self._expect_webrtc_signal(context, "announcement")
+
+    def _expect_webrtc_signal(self, context, signal):
+        self._cancel_webrtc_signaling_timer(context)
+        self._webrtc_signaling_timers[context] = self.loop.call_later(
+            WEBRTC_SIGNALING_TIMEOUT, self._webrtc_signaling_failed, context, f"{signal} timeout"
+        )
+
+    def _cancel_webrtc_signaling_timer(self, context):
+        timer = self._webrtc_signaling_timers.pop(context, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _webrtc_signaling_failed(self, context, reason):
+        self._cancel_webrtc_signaling_timer(context)
+        self._requested_webrtc_sessions.pop(context, None)
+        session_id = self._webrtc_current_sessions.get(context)
+        if session_id:
+            self._detach_webrtc_session(session_id)
+            self._close_webrtc_peer(session_id)
+        LOGGER.warning(f"WebRTC signaling failed for {context}: {reason}")
+        self._schedule_webrtc_reconnect(context)
+
+    def _close_webrtc_peer(self, session_id):
+        task = asyncio.create_task(self.webrtc_handler.close_session(session_id))
+        self._webrtc_close_tasks.add(task)
+        task.add_done_callback(self._webrtc_close_tasks.discard)
+        task.add_done_callback(self._log_message_processing_error)
 
     def _on_ping(self, _ws_app, message):
         """Handle Ping Message"""
@@ -310,25 +462,25 @@ class SomfyProtectWebsocket:
         idle_for = time.time() - self.last_message_at
         if idle_for > WEBSOCKET_IDLE_CLOSE_SECONDS:
             LOGGER.info("Closing websocket after {:.1f}s without messages".format(idle_for))
-            self.close()
+            self.request_reconnect()
+
+    def request_reconnect(self) -> None:
+        """End this socket connection so the supervisor can rebuild it."""
+        with self._close_lock:
+            if self._disconnect_requested:
+                return
+            self._disconnect_requested = True
+            self._ready = False
+            if self._ready_timeout is not None:
+                self._ready_timeout.cancel()
+                self._ready_timeout = None
+        self._websocket.close(timeout=0)
 
     async def on_message(self, _ws_app, message):
         """Handle New message received on WebSocket"""
+        if _ws_app is not self._websocket or self._closing or self._disconnect_requested:
+            return
         self.last_message_at = time.time()
-        if "websocket.connection.ready" in message:
-            LOGGER.info("Websocket Connection is READY")
-            return
-
-        if "websocket.error.token" in message:
-            LOGGER.warning("Websocket token error, refreshing and reconnecting")
-            try:
-                self.token = self.sso.refresh_tokens()
-            except (MissingTokenError, OSError, RuntimeError, ValueError) as e:
-                LOGGER.error("Unable to refresh websocket token: {}".format(e))
-            self._websocket.close()
-            return
-
-        logging.debug("Message: {}".format(message))
 
         try:
             message_json = json.loads(message)
@@ -338,6 +490,24 @@ class SomfyProtectWebsocket:
         if not isinstance(message_json, dict):
             LOGGER.warning("Unexpected websocket payload type")
             return
+
+        message_key = message_json.get("key")
+        if (message_key or message_json.get("type")) == "websocket.connection.ready":
+            with self._close_lock:
+                if self._ready or self._ready_timeout is None or self._disconnect_requested:
+                    return
+                self._ready_timeout.cancel()
+                self._ready_timeout = None
+                self._ready = True
+            LOGGER.info("WebSocket connection is READY")
+            self._replay_webrtc_intents()
+            return
+
+        if (message_key or message_json.get("type")) == "websocket.error.token":
+            self._reject_access_token()
+            self.request_reconnect()
+            return
+
         message_id = message_json.get("message_id")
         if not message_id:
             LOGGER.warning("Websocket message missing message_id")
@@ -377,7 +547,6 @@ class SomfyProtectWebsocket:
         }
         self.send_websocket_message(ack)
         self._default_message(message_json)
-        message_key = message_json.get("key")
         if not message_key:
             LOGGER.debug("Websocket message missing key")
             return
@@ -388,24 +557,58 @@ class SomfyProtectWebsocket:
             else:
                 callback(message_json)
         else:
-            LOGGER.debug("Unknown message: {}".format(message))
+            LOGGER.debug(f"No handler for WebSocket message key {message_key}")
+
+    def _reject_access_token(self):
+        LOGGER.warning("WebSocket rejected the handshake token")
+        if self.ws_state is not None:
+            self.ws_state.rejected_access_token = self.token["access_token"]
 
     def _on_error(self, _ws_app, error):
         """Handle Websocket Errors"""
-        LOGGER.error("Error in the websocket connection: {}".format(error))
+        if isinstance(error, websocket.WebSocketBadStatusException) and error.status_code in (401, 403):
+            self._reject_access_token()
+        else:
+            LOGGER.error(f"WebSocket connection error ({type(error).__name__})")
 
     def _on_open(self, _ws_app):
-        """Handle Websocket Open Connection"""
-        LOGGER.info("Opened connection")
+        """Start the READY deadline when the socket opens."""
+        with self._close_lock:
+            if _ws_app is not self._websocket:
+                return
+            disconnected = self._closing or self._disconnect_requested
+            if not disconnected:
+                self.last_message_at = time.time()
+                self._ready_timeout = threading.Timer(WEBSOCKET_READY_TIMEOUT, self._close_unready_socket)
+                self._ready_timeout.daemon = True
+                self._ready_timeout.start()
+        if disconnected:
+            self._websocket.close(timeout=0)
+        else:
+            LOGGER.info("Opened connection")
 
-    def _on_close(self, _ws_app, close_status_code, close_msg):
-        """Handle Websocket Close Connection"""
-        LOGGER.info("Websocket on_close, status {} => {}".format(close_status_code, close_msg))
-        if close_status_code is None and close_msg is None:
-            expires_at = None
-            if hasattr(self, "token") and isinstance(self.token, dict):
-                expires_at = self.token.get("expires_at")
-            LOGGER.info("Websocket closed without status, token expires_at: {}".format(expires_at))
+    def _close_unready_socket(self):
+        with self._close_lock:
+            if self._ready or self._closing or self._disconnect_requested:
+                return
+            self._disconnect_requested = True
+            self._ready_timeout = None
+        LOGGER.warning(f"WebSocket did not become READY within {WEBSOCKET_READY_TIMEOUT}s")
+        self._websocket.close(timeout=0)
+
+    def _on_close(self, _ws_app, close_status_code, _close_msg):
+        """Detach this connection once its socket closes."""
+        if _ws_app is not self._websocket:
+            return
+        with self._close_lock:
+            self._ready = False
+            self._disconnect_requested = True
+            if self._ready_timeout is not None:
+                self._ready_timeout.cancel()
+                self._ready_timeout = None
+        if self.ws_state is not None:
+            self.ws_state.detach(self)
+        LOGGER.info(f"WebSocket closed, status {close_status_code}")
 
     def _device_gate_triggered_from_monitor(self, message):
         """Gate Open from Monitor"""
@@ -423,56 +626,98 @@ class SomfyProtectWebsocket:
         """Gate Open from Mobile"""
         LOGGER.info("Gate Open from Mobile: {}".format(message))
 
-    async def _video_webrtc_hang_up(self, message):
-        """WEBRTC HangUP"""
-        LOGGER.info("WEBRTC HangUp: {}".format(message))
-        session_id = message.get("session_id")
-        context = self._webrtc_session_context.pop(session_id, None)
+    def _current_webrtc_context(self, session_id):
+        if not isinstance(session_id, str):
+            return None
+        context = self._webrtc_session_context.get(session_id)
+        if context and self._webrtc_current_sessions.get(context) == session_id:
+            return context
+        return None
+
+    def _detach_webrtc_session(self, session_id):
+        if not isinstance(session_id, str):
+            return None
+        context = self._current_webrtc_context(session_id)
+        self._owned_webrtc_sessions.discard(session_id)
+        self._webrtc_session_context.pop(session_id, None)
         had_video = session_id in self._webrtc_video_sessions
         self._webrtc_video_sessions.discard(session_id)
-        if session_id not in self._owned_webrtc_sessions:
-            return
-        if context and self._webrtc_current_sessions.get(context[1]) != session_id:
-            LOGGER.info(
-                f"Ignoring stale WebRTC hang-up for session {session_id}; "
-                f"current session is {self._webrtc_current_sessions.get(context[1])}"
-            )
-            return
-        self._owned_webrtc_sessions.discard(session_id)
-        await self.webrtc_handler.close_session(session_id)
-        if context and self._webrtc_current_sessions.get(context[1]) == session_id:
-            self._webrtc_current_sessions.pop(context[1], None)
-            # Only a session that streamed video for long enough earns a fresh retry budget
-            started = self._webrtc_session_started.pop(context[1], None)
+        started = self._webrtc_session_started.pop(session_id, None)
+        if context:
+            self._webrtc_current_sessions.pop(context, None)
+            self._cancel_webrtc_signaling_timer(context)
             if had_video and started is not None and time.monotonic() - started >= WEBRTC_STABLE_SECONDS:
-                self._webrtc_reconnect_attempts.pop(context[1], None)
-            self._schedule_webrtc_reconnect(*context)
-        elif context:
-            self._webrtc_reconnect_attempts.pop(context[1], None)
+                self._update_webrtc_attempts(context, 0)
+            if self.ws_state is not None:
+                self.ws_state.clear_video(self, context)
+        return context
 
-    def _schedule_webrtc_reconnect(self, site_id, device_id):
-        """Schedule one bounded recovery task for a disconnected camera."""
-        task = self._webrtc_reconnect_tasks.get(device_id)
-        if task is None or task.done():
-            task = asyncio.create_task(self._reconnect_webrtc_stream(site_id, device_id))
-            self._webrtc_reconnect_tasks[device_id] = task
+    async def _video_webrtc_hang_up(self, message):
+        """End a stream and retry only if it was the current session."""
+        session_id = message.get("session_id")
+        context = self._detach_webrtc_session(session_id)
+        if context:
+            generation = self._webrtc_intents.get(context)
+            reason = await self.webrtc_handler.ice_failure_reason(session_id) if self.ws_state is not None else None
+            try:
+                await self.webrtc_handler.close_session(session_id)
+            finally:
+                if self._webrtc_intents.get(context) == generation:
+                    self._recover_webrtc_session(context, session_id, reason)
 
-    async def _reconnect_webrtc_stream(self, site_id, device_id):
-        """Retry a server-closed WebRTC stream with bounded backoff."""
-        attempt = self._webrtc_reconnect_attempts.get(device_id, 0)
-        if attempt >= 3:
-            self._webrtc_reconnect_attempts.pop(device_id, None)
+    def _on_session_failed(self, session_id: str, reason: str) -> None:
+        context = self._detach_webrtc_session(session_id)
+        if context:
+            self._recover_webrtc_session(context, session_id, reason)
+
+    def _recover_webrtc_session(self, context, session_id, reason):
+        if not self._webrtc_intent_is_current(context):
             return
+        if self.ws_state is not None and reason and self.ws_state.report_failure(self, context, session_id, reason):
+            return
+        self._schedule_webrtc_reconnect(context)
+
+    def _update_webrtc_attempts(self, context, attempts):
+        state = self.ws_state
+        if state is None:
+            self._webrtc_reconnect_attempts[context] = attempts
+            return
+        with state.lock:
+            if self._webrtc_intent_is_current(context):
+                self._webrtc_reconnect_attempts[context] = attempts
+
+    def _schedule_webrtc_reconnect(self, context):
+        if not self._ready or not self._webrtc_intent_is_current(context):
+            return
+        if context in self._webrtc_reconnect_tasks or context in self._webrtc_current_sessions:
+            return
+        attempt = self._webrtc_reconnect_attempts.get(context, 0)
+        if attempt >= len(WEBRTC_RETRY_DELAYS):
+            if self.ws_state is not None:
+                with self.ws_state.lock:
+                    if self._webrtc_intent_is_current(context):
+                        self.ws_state.suspended.add(context)
+            LOGGER.warning(f"WebRTC retry budget exhausted for {context}")
+            return
+        task = asyncio.create_task(self._reconnect_webrtc_stream(context, attempt))
+        self._webrtc_reconnect_tasks[context] = task
+        task.add_done_callback(self._log_message_processing_error)
+
+    async def _reconnect_webrtc_stream(self, context, attempt):
         try:
-            await asyncio.sleep((1, 2, 5)[attempt])
-            if self._closing or device_id in self._webrtc_current_sessions:
-                return
-            session_id = self.start_webrtc_stream(site_id, device_id)
-            self._webrtc_session_context[session_id] = (site_id, device_id)
-            self._webrtc_reconnect_attempts[device_id] = attempt + 1
+            await asyncio.sleep(WEBRTC_RETRY_DELAYS[attempt])
         finally:
-            if self._webrtc_reconnect_tasks.get(device_id) is asyncio.current_task():
-                self._webrtc_reconnect_tasks.pop(device_id, None)
+            if self._webrtc_reconnect_tasks.get(context) is asyncio.current_task():
+                self._webrtc_reconnect_tasks.pop(context)
+        if (
+            not self._ready
+            or not self._webrtc_intent_is_current(context)
+            or context in self._webrtc_current_sessions
+            or context in self._requested_webrtc_sessions
+        ):
+            return
+        self._update_webrtc_attempts(context, attempt + 1)
+        self._begin_webrtc_request(context, uuid.uuid4().hex.upper())
 
     def _video_webrtc_keep_alive(self, message):
         """WEBRTC KeepAlive"""
@@ -480,7 +725,7 @@ class SomfyProtectWebsocket:
         site_id = message.get("site_id")
         device_id = message.get("device_id")
         session_id = message.get("session_id")
-        if session_id not in self._owned_webrtc_sessions:
+        if self._current_webrtc_context(session_id) != (site_id, device_id):
             return
         if not site_id or not device_id or not session_id:
             LOGGER.warning("Missing keepalive identifiers")
@@ -495,36 +740,55 @@ class SomfyProtectWebsocket:
         self.send_websocket_message(keepalive)
 
     def _video_webrtc_session(self, message):
-        """WEBRTC Session"""
-        LOGGER.info("WEBRTC Session: {}".format(message))
+        """Match a session announcement to the current camera request."""
         session_id = message.get("session_id")
         request_id = message.get("request_session_id")
+        context = message.get("site_id"), message.get("device_id")
+        if not isinstance(session_id, str) or not session_id or "request_session_id" not in message:
+            return
+        if not all(isinstance(value, str) and value for value in context):
+            return
+        pending = self._requested_webrtc_sessions.get(context)
         if (
-            session_id
-            and "request_session_id" in message
-            and (request_id is None or request_id in self._requested_webrtc_sessions)
+            not self._webrtc_intent_is_current(context)
+            or not pending
+            or (request_id != pending[0] and not (request_id is None and pending[1]))
         ):
-            self._owned_webrtc_sessions.add(session_id)
-            site_id = message.get("site_id")
-            device_id = message.get("device_id")
-            if site_id and device_id:
-                previous_session = self._webrtc_current_sessions.get(device_id)
-                if previous_session and previous_session != session_id:
-                    self._webrtc_video_sessions.discard(previous_session)
-                self._webrtc_session_context[session_id] = (site_id, device_id)
-                self._webrtc_current_sessions[device_id] = session_id
-                self._webrtc_session_started[device_id] = time.monotonic()
-                reconnect_task = self._webrtc_reconnect_tasks.pop(device_id, None)
-                if reconnect_task is not None:
-                    reconnect_task.cancel()
-        self._requested_webrtc_sessions.discard(request_id)
+            return
+        if session_id in self._owned_webrtc_sessions:
+            return
+        self._requested_webrtc_sessions.pop(context)
+        if pending[1] and request_id is None:
+            if self.ws_state is None:
+                self._webrtc_ambiguous_rest.discard(context)
+            else:
+                with self.ws_state.lock:
+                    if self._webrtc_intent_is_current(context):
+                        self._webrtc_ambiguous_rest.discard(context)
+        previous_session = self._webrtc_current_sessions.get(context)
+        if previous_session:
+            self._detach_webrtc_session(previous_session)
+            self._close_webrtc_peer(previous_session)
+        self._owned_webrtc_sessions.add(session_id)
+        self._webrtc_session_context[session_id] = context
+        self._webrtc_current_sessions[context] = session_id
+        self._webrtc_session_started[session_id] = time.monotonic()
+        self._expect_webrtc_signal(context, "offer")
 
     async def _video_webrtc_offer(self, message):
-        """WEBRTC Offer"""
-        if message.get("session_id") not in self._owned_webrtc_sessions:
-            LOGGER.debug("Ignoring WebRTC offer without an owned session")
+        """Negotiate only a currently owned session."""
+        session_id = message.get("session_id")
+        if not isinstance(session_id, str):
             return
-        await self.webrtc_handler.handle_offer(message)
+        context = self._current_webrtc_context(session_id)
+        if context != (message.get("site_id"), message.get("device_id")) or not self._webrtc_intent_is_current(context):
+            return
+        self._cancel_webrtc_signaling_timer(context)
+        await self.webrtc_handler.handle_offer(
+            message,
+            is_current=lambda: self._current_webrtc_context(session_id) == context
+            and self._webrtc_intent_is_current(context),
+        )
 
     def _video_webrtc_start(self, message):
         """WEBRTC Start - Initiates WebRTC session"""
@@ -546,7 +810,7 @@ class SomfyProtectWebsocket:
     async def _video_webrtc_candidate(self, message):
         """WEBRTC Candidate - Add remote ICE candidate from camera"""
         session_id = message.get("session_id")
-        if session_id not in self._owned_webrtc_sessions:
+        if self._current_webrtc_context(session_id) is None:
             return
         candidate_data = message.get("candidate")
         await self.webrtc_handler.add_remote_candidate(session_id, candidate_data)
@@ -1008,10 +1272,16 @@ class SomfyProtectWebsocket:
         # "message_id":"XX"
         # }
 
-    def send_websocket_message(self, message: dict):
-        """Send a message via the WebSocket connection"""
-        if self._websocket and self._websocket.sock and self._websocket.sock.connected:
-            self._websocket.send(json.dumps(message))
-            LOGGER.debug("Sent WebSocket message: {}".format(message.get("key", "ack")))
-        else:
-            LOGGER.warning("WebSocket is not connected. Unable to send message: {}".format(message.get("key", "ack")))
+    def send_websocket_message(self, message: dict) -> bool:
+        """Send a WebSocket message and report whether it was transmitted."""
+        key = message.get("key", "ack")
+        try:
+            if self._websocket and self._websocket.sock and self._websocket.sock.connected:
+                self._websocket.send(json.dumps(message))
+                LOGGER.debug(f"Sent WebSocket message: {key}")
+                return True
+        except (websocket.WebSocketException, OSError, RuntimeError, TypeError, ValueError) as e:
+            LOGGER.warning(f"WebSocket send failed for {key}: {type(e).__name__}")
+            return False
+        LOGGER.warning(f"WebSocket is not connected. Unable to send message: {key}")
+        return False

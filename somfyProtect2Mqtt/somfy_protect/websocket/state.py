@@ -1,0 +1,175 @@
+"""Preserve requested camera streams across WebSocket connections."""
+
+import logging
+import threading
+import time
+import uuid
+from collections import deque
+
+from somfy_protect.webrtc_handler import HLS_VIDEO_TIMEOUT
+
+LOGGER = logging.getLogger(__name__)
+
+ICE_FAILURE_WINDOW = 120
+RECOVERY_COOLDOWN = 300
+RECOVERY_WINDOW = 3600
+RECOVERY_LIMIT = 2
+
+Camera = tuple[str, str]
+
+
+class WebsocketState:
+    """Track stream commands and recovery across successive connections."""
+
+    def __init__(self, mqtt_client):
+        self.mqtt_client = mqtt_client
+        self.lock = threading.RLock()
+        self.instance = None
+        self.intents: dict[Camera, str] = {}
+        self.attempts: dict[Camera, int] = {}
+        self.suspended: set[Camera] = set()
+        self.ambiguous_rest: set[Camera] = set()
+        self.hls_cache = None
+        self.rejected_access_token: str | None = None
+        self.stopping = False
+        self._failures: dict[Camera, dict[str, float]] = {}
+        self._fresh_video: dict[Camera, float] = {}
+        self._pending_recovery: dict[Camera, float] = {}
+        self._recoveries: deque[float] = deque()
+
+    def attach(self, instance) -> bool:
+        """Route commands to this connection until it closes."""
+        with self.lock:
+            if self.stopping:
+                return False
+            self.instance = instance
+            self.mqtt_client.websocket_client = instance
+            return True
+
+    def detach(self, instance) -> None:
+        """Remove a closing connection without disturbing its successor."""
+        with self.lock:
+            if self.instance is instance:
+                self.instance = None
+                self._fresh_video.clear()
+            if getattr(self.mqtt_client, "websocket_client", None) is instance:
+                self.mqtt_client.websocket_client = None
+
+    def start_webrtc_stream(
+        self, site_id: str, device_id: str, session_id: str | None = None, *, use_rest: bool = False
+    ) -> str:
+        """Record a START before dispatching it to the connection."""
+        camera = (site_id, device_id)
+        with self.lock:
+            request_id = session_id or uuid.uuid4().hex.upper()
+            self.intents[camera] = request_id
+            self._clear_camera_recovery(camera)
+            allow_null = use_rest and camera not in self.ambiguous_rest
+            if use_rest:
+                # The REST action may reach the camera even if this socket never runs its callback.
+                self.ambiguous_rest.add(camera)
+            if self.instance is not None:
+                self.instance._submit_webrtc(
+                    self.instance._start_webrtc_stream, site_id, device_id, request_id, allow_null
+                )
+            return request_id
+
+    def stop_webrtc_stream(self, site_id: str, device_id: str) -> None:
+        """Remove a START before dispatching STOP to the connection."""
+        camera = (site_id, device_id)
+        with self.lock:
+            self.intents.pop(camera, None)
+            self._clear_camera_recovery(camera)
+            if self.instance is not None:
+                self.instance._submit_webrtc(self.instance._stop_webrtc_stream, site_id, device_id)
+            elif self.hls_cache is not None:
+                self.hls_cache.withdraw(device_id)
+
+    def cancel_webrtc_request(self, site_id: str, device_id: str, request_id: str) -> None:
+        """Remove a failed request if it is still the requested generation."""
+        camera = (site_id, device_id)
+        with self.lock:
+            if self.intents.get(camera) != request_id:
+                return
+            self.intents.pop(camera)
+            self._clear_camera_recovery(camera)
+            if self.instance is not None:
+                self.instance._submit_webrtc(self.instance._cancel_webrtc_request, site_id, device_id, request_id)
+
+    def _clear_camera_recovery(self, camera: Camera) -> None:
+        self.attempts.pop(camera, None)
+        self.suspended.discard(camera)
+        self._failures.pop(camera, None)
+        self._fresh_video.pop(camera, None)
+        self._pending_recovery.pop(camera, None)
+
+    def record_video(self, instance, camera: Camera) -> None:
+        """Record the time of playable video published by the current connection."""
+        with self.lock:
+            if self.instance is instance and camera in self.intents:
+                self._fresh_video[camera] = time.monotonic()
+
+    def clear_video(self, instance, camera: Camera) -> None:
+        """Forget freshness as soon as the current camera session ends."""
+        with self.lock:
+            if self.instance is instance:
+                self._fresh_video.pop(camera, None)
+
+    def report_failure(self, instance, camera: Camera, session_id: str, reason: str) -> bool:
+        """Request global recovery after two distinct qualified failures."""
+        with self.lock:
+            if self.instance is not instance or camera not in self.intents:
+                return False
+            self._fresh_video.pop(camera, None)
+            if reason != "ice_no_inbound":
+                return False
+            if camera in self.suspended:
+                return True
+            now = time.monotonic()
+            failures = self._failures.setdefault(camera, {})
+            for expired in [session for session, timestamp in failures.items() if now - timestamp > ICE_FAILURE_WINDOW]:
+                del failures[expired]
+            failures.setdefault(session_id, now)
+            if len(failures) < 2:
+                return False
+            self.suspended.add(camera)
+            self._pending_recovery[camera] = now + ICE_FAILURE_WINDOW
+            return True
+
+    def reserve_recovery(self):
+        """Reserve one restart for the current connection if its streams allow it."""
+        with self.lock:
+            if self.instance is None or not self._pending_recovery:
+                return None
+            now = time.monotonic()
+            eligible = []
+            for camera, deadline in list(self._pending_recovery.items()):
+                healthy = any(
+                    other != camera and now - last_frame < HLS_VIDEO_TIMEOUT
+                    for other, last_frame in self._fresh_video.items()
+                )
+                if healthy and now < deadline:
+                    continue
+                del self._pending_recovery[camera]
+                if healthy:
+                    LOGGER.warning(f"Camera {camera[1]} suspended while another camera is streaming")
+                else:
+                    eligible.append(camera)
+
+            if not eligible:
+                return None
+            while self._recoveries and now - self._recoveries[0] >= RECOVERY_WINDOW:
+                self._recoveries.popleft()
+            if len(self._recoveries) >= RECOVERY_LIMIT or (
+                self._recoveries and now - self._recoveries[-1] < RECOVERY_COOLDOWN
+            ):
+                LOGGER.warning("Camera stream recovery suspended due to WebSocket recovery rate limit")
+                return None
+
+            self._recoveries.append(now)
+            instance = self.instance
+            for camera in eligible:
+                self._clear_camera_recovery(camera)
+            self.detach(instance)
+            LOGGER.warning("Reconnecting WebSocket after repeated ICE failures without inbound checks")
+            return instance

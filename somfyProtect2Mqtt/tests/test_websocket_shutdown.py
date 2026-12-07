@@ -129,3 +129,73 @@ def test_close_connected_peers_after_receiving_video(client):
     assert all(peer.connectionState == "closed" for peer in peers)
     assert not asyncio.all_tasks(client.loop)
     assert client.loop.is_closed()
+
+
+def test_stop_from_external_thread_rejects_late_announcement(client, monkeypatch):
+    handler = client.webrtc_handler
+    sent = Mock(return_value=True)
+    monkeypatch.setattr(handler, "handle_offer", AsyncMock())
+    monkeypatch.setattr(client, "send_websocket_message", sent)
+    client.loop.call_soon_threadsafe(setattr, client, "_ready", True)
+    client.loop.call_soon_threadsafe(client.loop.set_debug, True)
+
+    request_id = client.start_webrtc_stream("site", "camera")
+    client.stop_webrtc_stream("site", "camera")
+
+    async def late_messages():
+        for request in (None, request_id):
+            announcement = {
+                "site_id": "site",
+                "device_id": "camera",
+                "session_id": "late",
+                "request_session_id": request,
+            }
+            client._video_webrtc_session(announcement)
+            await client._video_webrtc_offer(announcement)
+        handler.handle_offer.assert_not_awaited()
+        sent.assert_called_once()
+
+    asyncio.run_coroutine_threadsafe(late_messages(), client.loop).result(2)
+
+
+@pytest.mark.parametrize("rest_fails", [False, True])
+def test_mqtt_rest_requests_do_not_adopt_an_ambiguous_null(client, monkeypatch, rest_fails):
+    from business.mqtt import MqttContext, _handle_action
+    from requests import RequestException
+
+    camera = "site", "camera"
+    client.loop.call_soon_threadsafe(setattr, client, "_ready", True)
+    sends = []
+    monkeypatch.setattr(client, "send_websocket_message", lambda message: not sends.append(message))
+    monkeypatch.setattr("business.mqtt.threading.Timer", Mock())
+    api = Mock()
+    api.get_device.return_value = SimpleNamespace(video_backend="webrtc")
+    context = MqttContext(api, SimpleNamespace(websocket_client=client), {}, ["root", *camera, "command"])
+
+    def flush_loop():
+        done = threading.Event()
+        client.loop.call_soon_threadsafe(done.set)
+        assert done.wait(1)
+
+    _handle_action("stream_start", context)
+    flush_loop()
+    _handle_action("stream_stop", context)
+    if rest_fails:
+        api.action_device.side_effect = RequestException("REST failure")
+        with pytest.raises(RequestException):
+            _handle_action("stream_start", context)
+    else:
+        _handle_action("stream_start", context)
+
+    async def announcements():
+        message = {"site_id": camera[0], "device_id": camera[1], "session_id": "old", "request_session_id": None}
+        client._video_webrtc_session(message)
+        assert camera not in client._webrtc_current_sessions
+        assert len(sends) == 1
+        client._video_webrtc_session({**message, "session_id": "new", "request_session_id": sends[0]["session_id"]})
+        if rest_fails:
+            assert camera not in client._webrtc_current_sessions
+        else:
+            assert client._webrtc_current_sessions[camera] == "new"
+
+    asyncio.run_coroutine_threadsafe(announcements(), client.loop).result(2)
