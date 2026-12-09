@@ -32,7 +32,7 @@ class WebsocketState:
         self.hls_cache = None
         self.rejected_access_token: str | None = None
         self.stopping = False
-        self._failures: dict[Camera, dict[str, float]] = {}
+        self._ice_failures: dict[tuple[Camera, str], float] = {}
         self._fresh_video: dict[Camera, float] = {}
         self._pending_recovery: dict[Camera, float] = {}
         self._recoveries: deque[float] = deque()
@@ -52,6 +52,9 @@ class WebsocketState:
             if self.instance is instance:
                 self.instance = None
                 self._fresh_video.clear()
+                self._ice_failures.clear()
+                for camera in tuple(self._pending_recovery):
+                    self._clear_camera_recovery(camera)
             if getattr(self.mqtt_client, "websocket_client", None) is instance:
                 self.mqtt_client.websocket_client = None
 
@@ -99,7 +102,6 @@ class WebsocketState:
     def _clear_camera_recovery(self, camera: Camera) -> None:
         self.attempts.pop(camera, None)
         self.suspended.discard(camera)
-        self._failures.pop(camera, None)
         self._fresh_video.pop(camera, None)
         self._pending_recovery.pop(camera, None)
 
@@ -116,21 +118,30 @@ class WebsocketState:
                 self._fresh_video.pop(camera, None)
 
     def report_failure(self, instance, camera: Camera, session_id: str, reason: str) -> bool:
-        """Request global recovery after two distinct qualified failures."""
+        """Request recovery when recent failures implicate the current connection."""
         with self.lock:
             if self.instance is not instance or camera not in self.intents:
                 return False
             self._fresh_video.pop(camera, None)
-            if reason != "ice_no_inbound":
+            if reason not in ("ice_no_inbound", "announcement_timeout"):
                 return False
             if camera in self.suspended:
                 return True
             now = time.monotonic()
-            failures = self._failures.setdefault(camera, {})
-            for expired in [session for session, timestamp in failures.items() if now - timestamp > ICE_FAILURE_WINDOW]:
-                del failures[expired]
-            failures.setdefault(session_id, now)
-            if len(failures) < 2:
+            self._ice_failures = {
+                key: timestamp for key, timestamp in self._ice_failures.items() if now - timestamp <= ICE_FAILURE_WINDOW
+            }
+            if reason == "ice_no_inbound":
+                self._ice_failures.setdefault((camera, session_id), now)
+                recover = len(self._ice_failures) >= 2
+            else:
+                # The next attempt can fail before Somfy even announces a new ICE session.
+                recover = any(failed_camera == camera for failed_camera, _ in self._ice_failures)
+            LOGGER.debug(
+                f"WebSocket recovery for {camera}: reason={reason} "
+                f"recent_ice_failures={len(self._ice_failures)} threshold_met={recover}"
+            )
+            if not recover:
                 return False
             self.suspended.add(camera)
             self._pending_recovery[camera] = now + ICE_FAILURE_WINDOW
@@ -171,5 +182,5 @@ class WebsocketState:
             for camera in eligible:
                 self._clear_camera_recovery(camera)
             self.detach(instance)
-            LOGGER.warning("Reconnecting WebSocket after repeated ICE failures without inbound checks")
+            LOGGER.warning("Reconnecting WebSocket after ICE or subsequent signaling failures")
             return instance

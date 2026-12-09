@@ -9,7 +9,7 @@ from typing import Any, Dict, Iterable
 import yaml
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from utils.log_filters import H264DecodeWarningFilter, SecretRedactionFilter
+from utils.log_filters import H264DecodeWarningFilter, RtpPacketLogFilter, SecretRedactionFilter
 from yaml.parser import ParserError
 
 LOGGER = logging.getLogger(__name__)
@@ -48,6 +48,7 @@ def setup_logger(debug: bool = False, filename: str = "/var/log/somfyProtect.log
     except OSError as e:
         file_error = e
     for handler in handlers:
+        handler.addFilter(RtpPacketLogFilter())
         handler.addFilter(SecretRedactionFilter())
     logging.basicConfig(
         level=log_level,

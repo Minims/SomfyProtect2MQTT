@@ -12,6 +12,7 @@ from somfy_protect.webrtc_handler import WebRTCHandler
 
 with patch.dict(sys.modules, {"cv2": ModuleType("cv2")}):
     from somfy_protect.websocket import SomfyProtectWebsocket
+    from somfy_protect.websocket.state import WebsocketState
 
 
 def test_candidate_parsing_and_end_marker():
@@ -399,6 +400,37 @@ def test_signaling_failure_exhausts_retry_budget(monkeypatch, signal):
         client._replay_webrtc_intents()
         assert not client._requested_webrtc_sessions
         await client._cleanup_webrtc_resources()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ice_reason", ["ice_no_inbound", None])
+def test_announcement_timeout_after_hangup_only_recovers_with_ice_evidence(monkeypatch, ice_reason):
+    async def scenario():
+        client = _websocket_for_reconnect_tests()
+        state = WebsocketState(SimpleNamespace())
+        intent = state.start_webrtc_stream(*CAMERA)
+        state.attach(client)
+        client.ws_state = state
+        client._webrtc_reconnect_attempts = state.attempts
+        client.webrtc_handler.ice_failure_reason.return_value = ice_reason
+        monkeypatch.setattr("somfy_protect.websocket.WEBRTC_RETRY_DELAYS", (0, 0, 0))
+        try:
+            client._start_webrtc_stream(*CAMERA, intent)
+            client._video_webrtc_session(_announcement("initial", intent))
+            await client._video_webrtc_hang_up({"session_id": "initial"})
+            await client._webrtc_reconnect_tasks[CAMERA]
+            client._webrtc_signaling_timers[CAMERA]._run()
+
+            if ice_reason:
+                assert state.reserve_recovery() is client
+                assert state.intents[CAMERA] == intent
+                assert CAMERA not in client._webrtc_reconnect_tasks
+            else:
+                assert state.reserve_recovery() is None
+                assert CAMERA in client._webrtc_reconnect_tasks
+        finally:
+            await client._cleanup_webrtc_resources()
 
     asyncio.run(scenario())
 

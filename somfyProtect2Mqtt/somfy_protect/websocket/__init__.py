@@ -438,13 +438,16 @@ class SomfyProtectWebsocket:
 
     def _webrtc_signaling_failed(self, context, reason):
         self._cancel_webrtc_signaling_timer(context)
-        self._requested_webrtc_sessions.pop(context, None)
+        pending = self._requested_webrtc_sessions.pop(context, None)
         session_id = self._webrtc_current_sessions.get(context)
         if session_id:
             self._detach_webrtc_session(session_id)
             self._close_webrtc_peer(session_id)
         LOGGER.warning(f"WebRTC signaling failed for {context}: {reason}")
-        self._schedule_webrtc_reconnect(context)
+        if reason == "announcement timeout" and pending and not pending[1]:
+            self._recover_webrtc_session(context, pending[0], "announcement_timeout")
+        else:
+            self._schedule_webrtc_reconnect(context)
 
     def _close_webrtc_peer(self, session_id):
         task = asyncio.create_task(self.webrtc_handler.close_session(session_id))
@@ -671,10 +674,14 @@ class SomfyProtectWebsocket:
             self._recover_webrtc_session(context, session_id, reason)
 
     def _recover_webrtc_session(self, context, session_id, reason):
-        if not self._webrtc_intent_is_current(context):
-            return
-        if self.ws_state is not None and reason and self.ws_state.report_failure(self, context, session_id, reason):
-            return
+        state = self.ws_state
+        if state is not None:
+            with state.lock:
+                if not self._webrtc_intent_is_current(context):
+                    return
+                LOGGER.debug(f"WebRTC recovery classification for {context}, session/request {session_id}: {reason}")
+                if reason and state.report_failure(self, context, session_id, reason):
+                    return
         self._schedule_webrtc_reconnect(context)
 
     def _update_webrtc_attempts(self, context, attempts):
