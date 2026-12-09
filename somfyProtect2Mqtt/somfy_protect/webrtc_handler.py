@@ -993,6 +993,7 @@ class WebRTCHandler:
                 return None
             report = await asyncio.wait_for(pc.getStats(), timeout=1)
             if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(f"Media statistics for session {session_id}, ICE state={pc.iceConnectionState}")
                 media_stats = [s for s in report.values() if s.type == "inbound-rtp"]
                 if not any(s.kind == "video" for s in media_stats):
                     LOGGER.debug("No inbound video RTP stream reported for this session")
@@ -1013,13 +1014,18 @@ class WebRTCHandler:
     @staticmethod
     def _ice_without_inbound(pc, report) -> bool:
         """Recognize completed STUN discovery followed only by unanswered ICE checks."""
-        if pc.iceGatheringState != "complete" or pc.iceConnectionState in ("connected", "completed"):
-            return False
-        if not pc.localDescription or not any(
+        has_srflx = pc.localDescription is not None and any(
             line.startswith("a=candidate:") and " typ srflx" in line for line in pc.localDescription.sdp.splitlines()
-        ):
-            return False
+        )
         pairs = [stat for stat in report.values() if stat.type == "candidate-pair"]
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                f"ICE recovery evidence: gathering={pc.iceGatheringState} state={pc.iceConnectionState} "
+                f"srflx={has_srflx} checks(sent,requests_received,responses_received)="
+                f"{[(p.requestsSent, p.requestsReceived, p.responsesReceived) for p in pairs]}"
+            )
+        if pc.iceGatheringState != "complete" or pc.iceConnectionState in ("connected", "completed") or not has_srflx:
+            return False
         return any(pair.requestsSent > 0 for pair in pairs) and all(
             pair.requestsReceived == pair.responsesReceived == 0 for pair in pairs
         )

@@ -97,6 +97,41 @@ def test_recovery_reserved_once_and_cooldown_survives_replacement(monkeypatch):
     assert state.mqtt_client.websocket_client is replacement
 
 
+@pytest.mark.parametrize("same_connection", [True, False])
+def test_ice_evidence_survives_stop_and_combines_across_cameras_only_on_same_connection(same_connection):
+    state = WebsocketState(SimpleNamespace())
+    ws = Mock()
+    state.attach(ws)
+    state.start_webrtc_stream(*CAMERA)
+    assert not state.report_failure(ws, CAMERA, "one", "ice_no_inbound")
+    state.stop_webrtc_stream(*CAMERA)
+    if not same_connection:
+        state.detach(ws)
+        ws = Mock()
+        state.attach(ws)
+
+    state.start_webrtc_stream(*OTHER_CAMERA)
+    assert state.report_failure(ws, OTHER_CAMERA, "two", "ice_no_inbound") is same_connection
+    assert state.reserve_recovery() is (ws if same_connection else None)
+    assert CAMERA not in state.intents
+
+
+@pytest.mark.parametrize("camera,elapsed", [(OTHER_CAMERA, 15), (CAMERA, 121)])
+def test_announcement_timeout_requires_recent_ice_evidence_for_same_camera(monkeypatch, camera, elapsed):
+    now = Mock(return_value=0)
+    monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", now)
+    state = WebsocketState(SimpleNamespace())
+    ws = Mock()
+    state.attach(ws)
+    state.start_webrtc_stream(*CAMERA)
+    state.start_webrtc_stream(*OTHER_CAMERA)
+    assert not state.report_failure(ws, CAMERA, "one", "ice_no_inbound")
+
+    now.return_value = elapsed
+    assert not state.report_failure(ws, camera, "two", "announcement_timeout")
+    assert state.reserve_recovery() is None
+
+
 def test_rebuild_uses_current_token_and_replays_requested_cameras(monkeypatch):
     sso = Mock()
     sso.get_token.side_effect = [{"access_token": "old"}, {"access_token": "new"}]

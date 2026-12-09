@@ -247,6 +247,13 @@ cancels retries and prevents a late session announcement from restarting the
 stream. A new START requests video again. The bridge matches each offer to
 the current request for that camera. Sessions from the Somfy app are ignored.
 
+The bridge can rebuild its WebSocket after two ICE sessions with successful
+STUN discovery but no incoming checks or responses within 120 seconds on that
+connection. It also recovers when one such failure is followed by a session
+announcement timeout for the same camera. Recovery waits while another camera
+is delivering video, and is limited to two rebuilds per hour, at least five
+minutes apart.
+
 In go2rtc mode the bridge serves HLS on port `8090`. A playlist request returns
 HTTP 503 while waiting for playable video, after STOP, or when the playlist is
 over 15 seconds old. During a session change, segments from the preceding
@@ -283,7 +290,11 @@ Also unmute the player; browsers can start playback muted.
 At startup, audio received before the first decoded video frame is discarded so
 it does not get ahead of the video timeline. Repeated H264 `no frame!` decode
 warnings are limited to one every five seconds per decoder thread; other decode
-errors remain visible. Enable `debug` to retain every warning.
+errors remain visible. Enable `debug` to retain every warning, the negotiated
+video format, RTP totals at failure, and the dimensions of the first decoded
+HLS frame. Individual RTP packet traces are omitted to keep those diagnostics
+visible. If a Somfy Outdoor Camera plays in HD but stalls in FHD, select HD in
+the Somfy Protect app as a workaround.
 
 If a session ends or the video stalls, the bridge retries after 1, 2 and 5
 seconds. A session that delivers playable video and lasts at least 45 seconds
