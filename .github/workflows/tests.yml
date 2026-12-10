@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: 0.13.13
+          version: 0.13.14
       - run: uv sync --locked
       - run: uv run --locked python -m pytest -q
       - name: Verify exported requirements
