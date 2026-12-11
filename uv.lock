@@ -4,11 +4,11 @@ requires-python = ">=3.14"
 
 [[package]]
 name = "aenum"
-version = "3.1.17"
+version = "3.1.18"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/07/e9/8b283567c1fef7c24d1f390b37daede8b61593d8cdaffb8e95d571699e83/aenum-3.1.17.tar.gz", hash = "sha256:a969a4516b194895de72c875ece355f17c0d272146f7fda346ef74f93cf4d5ba", size = 137648, upload-time = "2026-03-20T20:43:29.846Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ec/71/adf3afb47c6c5c239e120ac71f4c507c1abb6edf444e74d5abca931b5bc8/aenum-3.1.18.tar.gz", hash = "sha256:e02e12ea6606b5ff0a92a872933f4c22e9c0f51a43c436e97ae0eca3ee51c2c5", size = 138377, upload-time = "2026-12-10T18:56:45.837Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/48/8d/1fe30c6fd8999b9d462547c4a1bb6690bda24af38f2913c4bec7decb81f2/aenum-3.1.17-py3-none-any.whl", hash = "sha256:8b883a37a04e74cc838ac442bdd28c266eae5bbf13e1342c7ef123ed25230139", size = 165560, upload-time = "2026-03-20T20:43:27.681Z" },
+    { url = "https://files.pythonhosted.org/packages/37/26/0f3c09e97804b1513d3f05d65d42e5ca62ba107633b1c269d6fa031047a0/aenum-3.1.18-py3-none-any.whl", hash = "sha256:a109c9d02044187800dedc7a4b4ec18bb2c658c6f076cb75d39d68de06433517", size = 166264, upload-time = "2026-12-10T18:56:43.68Z" },
 ]
 
 [[package]]
@@ -817,7 +817,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aenum", specifier = "==3.1.17" },
+    { name = "aenum", specifier = "==3.1.18" },
     { name = "aiortc", specifier = "==1.17.2" },
     { name = "oauthlib", specifier = "==4.0.1" },
     { name = "paho-mqtt", specifier = "==2.2.0" },

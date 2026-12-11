@@ -5,7 +5,7 @@ description = "Somfy Home Alarm Addon"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "aenum==3.1.17",
+    "aenum==3.1.18",
     "aiortc==1.17.2",
     "oauthlib==4.0.1",
     "paho-mqtt==2.2.0",
