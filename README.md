@@ -196,6 +196,11 @@ To start a stream:
 - Start the stream with `switch.***_stream`.
 - Select `webrtc` as the video backend exposed by Home Assistant/MQTT. The legacy `evostream` backend is deprecated.
 
+After a backend change, the bridge checks that camera after one second and
+publishes the backend reported by Somfy to `<prefix>/<site>/<device>/video_backend`.
+If the value still differs, it checks once more two seconds later. Automations
+can wait for the reported backend before issuing the next camera command.
+
 ### MQTT Camera
 
 Basic Lovelace card with shutter and stream controls:

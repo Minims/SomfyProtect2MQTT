@@ -11,7 +11,7 @@ from homeassistant.ha_discovery import ALARM_STATUS
 from paho.mqtt import client
 from requests import RequestException
 from somfy_protect.api import ACCESS_LIST, ACTION_LIST, TEST_SIREN_ACTIONS, SomfyProtectApi
-from somfy_protect.api.model import AvailableStatus
+from somfy_protect.api.model import AvailableStatus, Device
 from utils import parse_boolean
 
 # from business.streaming import rtmps_to_hls
@@ -101,15 +101,19 @@ def publish_site_state(
 
 
 def publish_device_state(mqtt_client, mqtt_config, site_id, device) -> None:
-    """Publish device status payload to MQTT."""
+    """Publish the confirmed device state and camera backend to MQTT."""
+    topic = f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device.id}"
+    device_type = device.device_definition.get("type", "")
+    if "camera" in device_type or "allinone" in device_type or "videophone" in device_type:
+        mqtt_publish(
+            mqtt_client=mqtt_client,
+            topic=f"{topic}/video_backend",
+            payload={"video_backend": device.video_backend},
+            retain=True,
+        )
     payload = build_device_status_payload(device)
     cache_device_state(site_id, device.id, payload)
-    mqtt_publish(
-        mqtt_client=mqtt_client,
-        topic=f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device.id}/state",
-        payload=payload,
-        retain=True,
-    )
+    mqtt_publish(mqtt_client=mqtt_client, topic=f"{topic}/state", payload=payload, retain=True)
 
 
 def publish_snapshot_bytes(mqtt_client, mqtt_config, site_id, device_id, byte_arr) -> None:
@@ -134,14 +138,12 @@ def _schedule_site_refresh(api, mqtt_client, mqtt_config, site_id) -> None:
     )
 
 
-def _schedule_device_refresh(api, mqtt_client, mqtt_config, site_id, device_id) -> None:
-    update_device(
-        api=api,
-        mqtt_client=mqtt_client,
-        mqtt_config=mqtt_config,
-        site_id=site_id,
-        device_id=device_id,
-    )
+def _schedule_device_refresh(api, mqtt_client, mqtt_config, site_id, device_id, expected_backend=None) -> None:
+    args = (api, mqtt_client, mqtt_config, site_id, device_id)
+    device = update_device(*args)
+    # Somfy can still report the previous backend just after accepting the change.
+    if expected_backend and device is not None and device.video_backend != expected_backend:
+        threading.Timer(2.0, update_device, args=args).start()
 
 
 ALARM_COMMANDS = {k for k in ALARM_STATUS if k != "triggered"}
@@ -192,6 +194,11 @@ def _handle_video_backend(text_payload, context: MqttContext) -> bool:
         action="change_video_backend",
         video_backend=text_payload,
     )
+    threading.Timer(
+        1.0,
+        _schedule_device_refresh,
+        args=(context.api, context.mqtt_client, context.mqtt_config, site_id, device_id, text_payload),
+    ).start()
     return True
 
 
@@ -314,7 +321,7 @@ def _handle_setting(text_payload, context: MqttContext) -> None:
     site_id = context.topic_parts[1]
     device_id = context.topic_parts[2]
     setting = context.topic_parts[3]
-    if setting == "stream":
+    if setting in ("stream", "video_backend"):
         return
     if text_payload.lower() in ("true", "false", "1", "0", "yes", "no", "on", "off"):
         text_payload = parse_boolean(text_payload)
@@ -365,23 +372,18 @@ def mqtt_publish(mqtt_client, topic, payload, qos=0, retain=False, is_json=True)
     return mqtt_client.client.publish(topic, payload, qos=qos, retain=retain)
 
 
-def update_device(api, mqtt_client, mqtt_config, site_id, device_id):
-    """Update MQTT data for a device"""
+def update_device(api, mqtt_client, mqtt_config, site_id, device_id) -> Device | None:
+    """Fetch and publish one device, returning its confirmed state on success."""
     LOGGER.info(f"Live Update device {device_id}")
     device_label = device_id
     try:
         device = api.get_device(site_id=site_id, device_id=device_id)
         device_label = device.label
-        payload = build_device_status_payload(device)
-        # Push status to MQTT
-        mqtt_publish(
-            mqtt_client=mqtt_client,
-            topic=f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device.id}/state",
-            payload=payload,
-            retain=True,
-        )
+        publish_device_state(mqtt_client, mqtt_config, site_id, device)
+        return device
     except (RequestException, AttributeError, KeyError, ValueError) as e:
         LOGGER.exception(f"Error while refreshing {device_label}: {e}")
+        return None
 
 
 def update_site(api, mqtt_client, mqtt_config, site_id):
