@@ -1,13 +1,14 @@
 """Media-side regression tests for session recovery and negotiation."""
 
 import asyncio
+import logging
 import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
-from aiortc.rtp import RTCP_PSFB_PLI, RtcpPsfbPacket
+from aiortc.rtp import RTCP_PSFB_PLI, RtcpPsfbPacket, RtpPacket
 from aiortc.sdp import candidate_from_sdp
 from somfy_protect.webrtc_handler import WebRTCHandler
 
@@ -68,10 +69,11 @@ def test_ice_failure_cleanup_and_qualification(discovery, inbound, reason):
 
 
 @pytest.mark.parametrize("offer_audio", [False, True])
-def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio):
+def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio, caplog):
     """Negotiate an actual camera peer and receive video through the production handler."""
 
     async def scenario():
+        caplog.set_level(logging.DEBUG, logger="somfy_protect.webrtc_handler")
         config = RTCConfiguration(iceServers=[])
         camera = RTCPeerConnection(config)
         messages = []
@@ -114,6 +116,21 @@ def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio):
                     candidate.sdpMLineIndex = values["sdpMLineIndex"]
                     await camera.addIceCandidate(candidate)
             await asyncio.wait_for(asyncio.gather(frame.wait(), pli.wait()), timeout=6)
+            # A valid SRTP packet with an unnegotiated PT is silently dropped by aiortc.
+            unknown = RtpPacket(payload_type=120, ssrc=12345, payload=b"private-payload").serialize()
+            await sender.transport._send_rtp(unknown)
+            await sender.transport.transport._send(unknown)
+            # Authenticated RTP with padding longer than its payload fails during parsing.
+            malformed = RtpPacket(payload_type=120, ssrc=12345, sequence_number=1, payload=b"\xff").serialize()
+            await sender.transport._send_rtp(bytes([malformed[0] | 0x20]) + malformed[1:])
+            frame.clear()
+            await asyncio.wait_for(frame.wait(), timeout=2)
+            await handler.close_session("local")
+            assert caplog.text.count("RTP routing for session local") == 1
+            assert "rejected_by_pt={120: 1}" in caplog.text
+            assert "srtp_errors=1 parse_errors=1" in caplog.text
+            assert "Inbound video packets=" in caplog.text
+            assert "private-payload" not in caplog.text
         finally:
             source.stop()
             await handler.cleanup()

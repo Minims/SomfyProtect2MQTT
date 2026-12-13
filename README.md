@@ -291,9 +291,13 @@ At startup, audio received before the first decoded video frame is discarded so
 it does not get ahead of the video timeline. Repeated H264 `no frame!` decode
 warnings are limited to one every five seconds per decoder thread; other decode
 errors remain visible. Enable `debug` to retain every warning, the negotiated
-video format, RTP totals at failure, and the dimensions of the first decoded
-HLS frame. Individual RTP packet traces are omitted to keep those diagnostics
-visible. If a Somfy Outdoor Camera plays in HD but stalls in FHD, select HD in
+video format and the dimensions of the first decoded HLS frame. At failure or
+manual stop, compare the negotiated video payload type (PT) with the `RTP routing`
+totals for parsed, routed and rejected packets by PT. The same line counts SRTP
+decryption failures and RTP parsing errors separately. Compare `Inbound video`
+with the latest RTCP `Sender report video` if available. A missing report leaves
+the camera's transmitted count unknown. Individual RTP packet traces are omitted.
+If a Somfy Outdoor Camera plays in HD but stalls in FHD, select HD in
 the Somfy Protect app as a workaround.
 
 If a session ends or the video stalls, the bridge retries after 1, 2 and 5

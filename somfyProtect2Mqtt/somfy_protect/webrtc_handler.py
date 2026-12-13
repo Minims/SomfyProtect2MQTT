@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
@@ -26,6 +26,7 @@ from aiortc.mediastreams import MediaStreamError
 from aiortc.sdp import SessionDescription, candidate_from_sdp
 from business.mqtt import publish_snapshot_bytes
 from PIL import ImageDraw, ImageFont
+from pylibsrtp import Error as SrtpError
 
 # Set PyAV logging level to ERROR to suppress FFmpeg warnings
 av.logging.set_level(av.logging.ERROR)
@@ -354,6 +355,64 @@ class SilenceAudioTrack(AudioStreamTrack):
         return frame
 
 
+@dataclass
+class _RtpDiagnostics:
+    """Count media packets across the distinct DTLS transports of one peer."""
+
+    parsed: Counter = field(default_factory=Counter)
+    rejected: Counter = field(default_factory=Counter)
+    decrypted: int = 0
+    srtp_errors: int = 0
+    monitored: int = 0
+
+    def watch(self, transport) -> None:
+        """Attach per-instance counters before aiortc starts its receive loop."""
+
+        @transport.on("statechange")
+        def on_state_change():
+            if transport.state != "connected":
+                return
+            # aiortc 1.17.2 exposes neither SRTP failures nor routing drops in getStats().
+            try:
+                srtp = transport._rx_srtp
+                router = transport._rtp_router
+                unprotect = srtp.unprotect
+                route = router.route_rtp
+            except AttributeError:
+                LOGGER.debug("RTP diagnostics unavailable for this transport")
+                return
+
+            def count_decryption(data):
+                try:
+                    packet = unprotect(data)
+                except SrtpError, ValueError:
+                    self.srtp_errors += 1
+                    raise
+                self.decrypted += 1
+                return packet
+
+            def count_route(packet):
+                self.parsed[packet.payload_type] += 1
+                receiver = route(packet)
+                if receiver is None:
+                    self.rejected[packet.payload_type] += 1
+                return receiver
+
+            srtp.unprotect = count_decryption
+            router.route_rtp = count_route
+            self.monitored += 1
+
+    def log(self, session_id: str) -> None:
+        """Report totals by RTP payload type without packet contents or addresses."""
+        routed = {pt: count - self.rejected[pt] for pt, count in self.parsed.items()}
+        LOGGER.debug(
+            f"RTP routing for session {session_id} transports={self.monitored} "
+            f"parsed_by_pt={dict(self.parsed)} routed_by_pt={routed} "
+            f"rejected_by_pt={dict(self.rejected)} srtp_errors={self.srtp_errors} "
+            f"parse_errors={self.decrypted - self.parsed.total()}"
+        )
+
+
 class WebRTCHandler:
     """Handles WebRTC connections for Somfy Protect cameras"""
 
@@ -397,6 +456,7 @@ class WebRTCHandler:
         self._on_video_received = on_video_received
         self.__class__._instances.add(self)
         self.peer_connections = {}
+        self._rtp_diagnostics = {}
         self.device_sessions = {}
         self._offer_locks = {}
         self._offer_tasks = {}
@@ -570,6 +630,11 @@ class WebRTCHandler:
         # Set remote description
         offer = RTCSessionDescription(sdp=sdp, type=offer_type)
         await pc.setRemoteDescription(offer)
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            diagnostics = _RtpDiagnostics()
+            self._rtp_diagnostics[session_id] = diagnostics
+            for transport in {receiver.transport for receiver in pc.getReceivers()}:
+                diagnostics.watch(transport)
         for candidate in self._pending_candidates.pop(session_id, []):
             await self.add_remote_candidate(session_id, candidate)
 
@@ -988,6 +1053,10 @@ class WebRTCHandler:
         pc = self.peer_connections.get(session_id)
         if pc is None:
             return None
+        return await self._session_statistics(session_id, pc)
+
+    async def _session_statistics(self, session_id, pc) -> str | None:
+        diagnostics = self._rtp_diagnostics.pop(session_id, None)
         try:
             if pc.iceConnectionState in ("connected", "completed") and not LOGGER.isEnabledFor(logging.DEBUG):
                 return None
@@ -1002,13 +1071,18 @@ class WebRTCHandler:
                         f"Inbound {stat.kind} packets={stat.packetsReceived} bytes={stat.bytesReceived} "
                         f"lost={stat.packetsLost} jitter={stat.jitter} NACK={stat.nackCount}"
                     )
-                for stat in report.values():
-                    if stat.type == "remote-outbound-rtp":
-                        LOGGER.debug(f"Sender report {stat.kind} packets={stat.packetsSent} bytes={stat.bytesSent}")
+                senders = [s for s in report.values() if s.type == "remote-outbound-rtp"]
+                if not any(s.kind == "video" for s in senders):
+                    LOGGER.debug("Sender report video unavailable")
+                for stat in senders:
+                    LOGGER.debug(f"Sender report {stat.kind} packets={stat.packetsSent} bytes={stat.bytesSent}")
             if self._ice_without_inbound(pc, report):
                 return "ice_no_inbound"
         except (TimeoutError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as e:
-            LOGGER.debug(f"Media failure statistics unavailable: {type(e).__name__}")
+            LOGGER.debug(f"Media statistics unavailable: {type(e).__name__}")
+        finally:
+            if diagnostics is not None:
+                diagnostics.log(session_id)
         return None
 
     @staticmethod
@@ -1049,7 +1123,11 @@ class WebRTCHandler:
                 self.device_sessions.pop(device_id, None)
                 await self._reset_hls_muxer(device_id)
         if pc is not None:
-            await pc.close()
+            try:
+                if session_id in self._rtp_diagnostics:
+                    await self._session_statistics(session_id, pc)
+            finally:
+                await pc.close()
             LOGGER.info(f"Closed and removed peer connection for session {session_id}")
 
     async def cleanup(self, preserve_hls=False):
