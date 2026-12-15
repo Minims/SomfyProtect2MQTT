@@ -5,7 +5,7 @@ import logging
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from somfy_protect.webrtc_handler import WebRTCHandler
@@ -161,7 +161,7 @@ def test_overlapping_offers_preserve_latest_session(monkeypatch):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("event", ["hangup", "candidate", "cleanup"])
+@pytest.mark.parametrize("event", ["hangup", "candidate", "early_candidate", "cleanup"])
 def test_pending_offer_handles_session_events(monkeypatch, event):
     async def scenario():
         handler = WebRTCHandler(None, {}, lambda message: None, "go2rtc")
@@ -204,6 +204,11 @@ def test_pending_offer_handles_session_events(monkeypatch, event):
                 "offer": {"sdp": "v=0", "type": "offer"},
             }
 
+        if event == "early_candidate":
+            handler.prepare_session("second")
+            await handler.add_remote_candidate(
+                "second", {"sdp": "candidate:1 1 udp 123 192.0.2.1 4567 typ host", "sdpMid": "0"}
+            )
         first = asyncio.create_task(handler.handle_offer(offer("first")))
         await asyncio.wait_for(negotiating.wait(), 1)
         second = asyncio.create_task(handler.handle_offer(offer("second")))
@@ -212,7 +217,7 @@ def test_pending_offer_handles_session_events(monkeypatch, event):
             await handler.close_session("second")
         elif event == "cleanup":
             await handler.cleanup()
-        else:
+        elif event == "candidate":
             await handler.add_remote_candidate("second", None)
         resume.set()
         await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), 2)
@@ -221,6 +226,9 @@ def test_pending_offer_handles_session_events(monkeypatch, event):
                 assert set(handler.peer_connections) == {"first"}
             elif event == "cleanup":
                 assert not handler.peer_connections
+            elif event == "early_candidate":
+                assert len(peers[1].candidates) == 1
+                assert peers[1].candidates[0].ip == "192.0.2.1"
             else:
                 assert peers[1].candidates == [None]
         finally:
@@ -281,12 +289,30 @@ def _websocket_for_reconnect_tests():
     client.loop = asyncio.get_running_loop()
     client._ready = True
     client.webrtc_handler = AsyncMock()
+    client.webrtc_handler.prepare_session = Mock()
     client.send_websocket_message = lambda message: True
     return client
 
 
 def _announcement(session_id, request_id):
     return {"site_id": CAMERA[0], "device_id": CAMERA[1], "session_id": session_id, "request_session_id": request_id}
+
+
+def test_early_candidate_is_accepted_only_for_announced_session():
+    async def scenario():
+        client = _websocket_for_reconnect_tests()
+        handler = WebRTCHandler(None, {}, lambda message: None)
+        client.webrtc_handler = handler
+        client._start_webrtc_stream(*CAMERA, "ours")
+        client._video_webrtc_session(_announcement("s", "ours"))
+        await client._video_webrtc_candidate({"session_id": "s", "candidate": None})
+        assert handler._pending_candidates["s"] == [None]
+        await handler.close_session("s")
+        await client._video_webrtc_candidate({"session_id": "s", "candidate": None})
+        assert "s" not in handler._pending_candidates
+        await client._cleanup_webrtc_resources()
+
+    asyncio.run(scenario())
 
 
 def test_late_hangup_offer_and_candidate_cannot_replace_current_session():

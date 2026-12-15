@@ -780,6 +780,7 @@ class SomfyProtectWebsocket:
         self._webrtc_session_context[session_id] = context
         self._webrtc_current_sessions[context] = session_id
         self._webrtc_session_started[session_id] = time.monotonic()
+        self.webrtc_handler.prepare_session(session_id)
         self._expect_webrtc_signal(context, "offer")
 
     async def _video_webrtc_offer(self, message):
@@ -789,6 +790,7 @@ class SomfyProtectWebsocket:
             return
         context = self._current_webrtc_context(session_id)
         if context != (message.get("site_id"), message.get("device_id")) or not self._webrtc_intent_is_current(context):
+            LOGGER.debug("Ignoring WebRTC offer for an unowned or inactive session")
             return
         self._cancel_webrtc_signaling_timer(context)
         await self.webrtc_handler.handle_offer(
