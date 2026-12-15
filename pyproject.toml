@@ -16,7 +16,7 @@ dependencies = [
     "requests-oauthlib==2.0.0",
     "schedule==1.2.2",
     "simple-http-server==0.22.3",
-    "urllib3==2.8.0",
+    "urllib3==2.8.1",
     "websocket-client==1.9.2",
 ]
 
