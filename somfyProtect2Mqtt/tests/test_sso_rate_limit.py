@@ -118,3 +118,18 @@ class TestRateLimitSleepReleasesLock:
         elapsed = time.monotonic() - start
 
         assert elapsed < 0.05, f"Unexpected sleep: {elapsed:.3f}s"
+
+
+def test_websocket_reuses_token_renewed_by_rest():
+    sso = _make_sso()
+    sso.set_token({"access_token": "current"})
+    assert sso.refresh_rejected_token("old") == {"access_token": "current"}
+    sso.oauth.refresh_token.assert_not_called()
+
+
+def test_websocket_rechecks_token_after_rate_limit_wait(monkeypatch):
+    sso = _make_sso()
+    sso.set_token({"access_token": "old"})
+    monkeypatch.setattr(sso, "_wait_for_rate_limit_reset_locked", lambda: sso.set_token({"access_token": "current"}))
+    assert sso.refresh_rejected_token("old") == {"access_token": "current"}
+    sso.oauth.refresh_token.assert_not_called()

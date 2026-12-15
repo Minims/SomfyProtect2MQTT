@@ -69,3 +69,13 @@ class H264DecodeWarningFilter(logging.Filter):
         self._decoder.last_warning = now
         self._decoder.suppressed = 0
         return True
+
+
+class RtpPacketLogFilter(logging.Filter):
+    """Keep per-packet RTP traces from crowding out WebRTC diagnostics."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.DEBUG or record.name not in ("aiortc.rtcrtpreceiver", "aiortc.rtcrtpsender"):
+            return True
+        message = record.getMessage()
+        return " < RtpPacket(" not in message and " > RtpPacket(" not in message

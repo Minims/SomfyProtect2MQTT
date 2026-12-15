@@ -93,3 +93,28 @@ def test_setup_logger_installs_one_decoder_warning_filter(tmp_path):
         for handler in list(root.handlers):
             handler.close()
             root.removeHandler(handler)
+
+
+def test_debug_retains_media_diagnostics_without_per_packet_logging(tmp_path):
+    log_file = tmp_path / "webrtc.log"
+    root = logging.getLogger()
+    original_level = root.level
+    setup_logger(debug=True, filename=str(log_file))
+    try:
+        receiver = logging.getLogger("aiortc.rtcrtpreceiver")
+        receiver.debug("RTCRtpReceiver(video) < %s", "RtpPacket(seq=42)")
+        receiver.debug("RTCRtpReceiver(video) < %s", "RtcpSrPacket(ssrc=42)")
+        sender = logging.getLogger("aiortc.rtcrtpsender")
+        sender.debug("RTCRtpSender(audio) > %s", "RtpPacket(seq=43)")
+        receiver.warning("RTCRtpReceiver(video) failed to decode H264 frame: [h264] no frame!")
+        logging.getLogger("somfy_protect.webrtc_handler").debug("Inbound video packets=19")
+        log = log_file.read_text()
+        assert "RtpPacket(" not in log
+        assert "RtcpSrPacket(" in log
+        assert "no frame!" in log
+        assert "Inbound video packets=19" in log
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        root.setLevel(original_level)

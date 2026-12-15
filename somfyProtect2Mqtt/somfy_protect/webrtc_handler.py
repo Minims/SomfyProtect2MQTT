@@ -4,18 +4,17 @@ import asyncio
 import ipaddress
 import json
 import logging
-import math
-import os
-import re
 import shutil
 import tempfile
 import threading
 import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
-from typing import Optional
+from pathlib import Path
 
 import aioice.ice
 
@@ -24,9 +23,10 @@ import av
 import ifaddr
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
-from aiortc.sdp import candidate_from_sdp
+from aiortc.sdp import SessionDescription, candidate_from_sdp
 from business.mqtt import publish_snapshot_bytes
 from PIL import ImageDraw, ImageFont
+from pylibsrtp import Error as SrtpError
 
 # Set PyAV logging level to ERROR to suppress FFmpeg warnings
 av.logging.set_level(av.logging.ERROR)
@@ -40,6 +40,10 @@ logging.getLogger("aiortc.codecs.h264").setLevel(logging.ERROR)
 # before the ICE negotiation completes, and no frame can arrive until it does, so this
 # has to outlast that negotiation rather than the frame interval.
 HLS_TRACK_WAIT_SECONDS = 30
+
+# How long to wait for an inbound video SSRC before giving up on sending the initial PLI.
+PLI_WAIT_SECONDS = 5.0
+PLI_POLL_INTERVAL = 0.2
 
 # Where the HLS server listens. The defaults keep it reachable from another container,
 # as the Home Assistant add-on needs; an installation whose reader is on the same host
@@ -103,10 +107,150 @@ if getattr(aioice.ice.get_host_addresses, "__name__", "") != "_filtered_get_host
     aioice.ice.get_host_addresses = _filtered_get_host_addresses
 
 
-class HLSHandler(BaseHTTPRequestHandler):
-    """Serve HLS playlists and segments from memory."""
+# Keep the advertised target constant for the lifetime of the live playlist.
+HLS_VIDEO_TIMEOUT = 15
+HLS_TARGET_DURATION = 2
+HLS_WINDOW_SIZE = 8
+AUDIO_PAUSE_SECONDS = 0.5
+_hls_time = time.monotonic
 
-    handler: Optional["WebRTCHandler"] = None
+
+@dataclass
+class _PublishedSegment:
+    name: str
+    data: bytes
+    duration: float
+    discontinuity: bool
+    longest_playlist: float = 0
+
+    @property
+    def retention_duration(self) -> float:
+        """Cover both measured and advertised segment durations during retention."""
+        return max(self.duration, round(self.duration, 3))
+
+
+@dataclass
+class _LivePlaylist:
+    window: deque[_PublishedSegment] = field(default_factory=deque)
+    retired: dict[str, tuple[float, bytes]] = field(default_factory=dict)
+    media_sequence: int = 0
+    discontinuity_sequence: int = 0
+    tracks: tuple[str, ...] = ()
+    body: bytes = b""
+    expires: float = 0
+
+    def retire_first(self, now: float) -> None:
+        """Advance the media sequence and retain the oldest segment for existing readers."""
+        segment = self.window.popleft()
+        self.media_sequence += 1
+        self.discontinuity_sequence += segment.discontinuity
+        expires = now + segment.retention_duration + segment.longest_playlist
+        self.retired[segment.name] = (expires, segment.data)
+
+    def withdraw(self, now: float) -> None:
+        """Retire the current window when its producer stops."""
+        while self.window:
+            self.retire_first(now)
+        self.body = b""
+
+    def expire(self, now: float) -> None:
+        """Withdraw stale media and release expired segment bytes."""
+        if self.window and now >= self.expires:
+            self.withdraw(self.expires)
+        for name, (expires, _) in list(self.retired.items()):
+            if now >= expires:
+                del self.retired[name]
+
+
+class _HLSCache:
+    """Own published media and the HTTP listener across WebRTC reconnections."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._playlists: dict[str, _LivePlaylist] = {}
+        self.indices = {}
+        self.server = None
+
+    def register(self, device_id: str) -> None:
+        """Let readers distinguish a starting camera from an unknown one."""
+        with self._lock:
+            self._playlists.setdefault(device_id, _LivePlaylist())
+
+    def withdraw(self, device_id: str) -> None:
+        """Stop serving the manifest while honoring previously advertised segment URLs."""
+        now = _hls_time()
+        with self._lock:
+            playlist = self._playlists.get(device_id)
+            if playlist is not None:
+                playlist.expire(now)
+                playlist.withdraw(now)
+
+    def publish(self, device_id, name, data, duration, tracks, discontinuity):
+        """Publish a completed segment and its updated manifest atomically."""
+        now = _hls_time()
+        with self._lock:
+            playlist = self._playlists[device_id]
+            playlist.expire(now)
+            discontinuity = bool(playlist.tracks) and (
+                discontinuity or playlist.tracks != tracks or not playlist.window
+            )
+            playlist.tracks = tracks
+            if len(playlist.window) == HLS_WINDOW_SIZE:
+                playlist.retire_first(now)
+            playlist.window.append(_PublishedSegment(name, data, duration, discontinuity))
+            window_duration = sum(segment.retention_duration for segment in playlist.window)
+            lines = [
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                "#EXT-X-INDEPENDENT-SEGMENTS",
+                f"#EXT-X-TARGETDURATION:{HLS_TARGET_DURATION}",
+                f"#EXT-X-MEDIA-SEQUENCE:{playlist.media_sequence}",
+                f"#EXT-X-DISCONTINUITY-SEQUENCE:{playlist.discontinuity_sequence}",
+            ]
+            for segment in playlist.window:
+                segment.longest_playlist = max(segment.longest_playlist, window_duration)
+                if segment.discontinuity:
+                    lines.append("#EXT-X-DISCONTINUITY")
+                lines.extend((f"#EXTINF:{segment.duration:.3f},", segment.name))
+            playlist.body = ("\n".join(lines) + "\n").encode()
+            playlist.expires = now + HLS_VIDEO_TIMEOUT
+
+    def snapshot(self, device_id: str, filename: str) -> bytes | None:
+        """Return immutable bytes for a reader to send after releasing the cache lock."""
+        now = _hls_time()
+        with self._lock:
+            playlist = self._playlists.get(device_id)
+            if playlist is None:
+                return None
+            playlist.expire(now)
+            if filename == "playlist.m3u8":
+                return playlist.body
+            for segment in playlist.window:
+                if segment.name == filename:
+                    return segment.data
+            retired = playlist.retired.get(filename)
+            return retired[1] if retired else None
+
+    def expire(self) -> None:
+        """Release expired segments even when no players are polling."""
+        now = _hls_time()
+        with self._lock:
+            for playlist in self._playlists.values():
+                playlist.expire(now)
+
+    def close(self) -> None:
+        """Stop the HTTP listener and release all published media on shutdown."""
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+        with self._lock:
+            self._playlists.clear()
+            self.indices.clear()
+
+
+class HLSHandler(BaseHTTPRequestHandler):
+    """Serve the published playlist and retained segments."""
 
     def log_message(self, *args, **_kwargs):
         """Suppress default HTTP server logs."""
@@ -114,60 +258,50 @@ class HLSHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """Handle playlist and segment requests."""
-        return self._do_get()
-
-    def _do_get(self):
-        """Handle playlist and segment requests."""
-        handler = self.__class__.handler
-        if handler is None:
+        path_parts = self.path.partition("?")[0].strip("/").split("/")
+        if len(path_parts) != 2:
             self.send_error(404)
             return
-        path_parts = self.path.strip("/").split("/")
-        if len(path_parts) < 2:
+        device_id, filename = path_parts
+        is_playlist = filename == "playlist.m3u8"
+        if not is_playlist and not filename.endswith(".ts"):
             self.send_error(404)
             return
-        device_id = path_parts[0]
-        filename = path_parts[1]
-        if device_id not in handler.hls_segments:
+        body = self.server.cache.snapshot(device_id, filename)
+        if body is None:
             self.send_error(404)
             return
-        segments = handler.hls_segments[device_id]
-        if filename == "playlist.m3u8":
-            playlist = segments.get("playlist", b"")
-            if not playlist:
-                self.send_response(503)
-                self.send_header("Content-Length", "0")
-                self.send_header("Retry-After", "1")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                return
+        if is_playlist and not body:
+            self.send_response(503)
+            self.send_header("Retry-After", "1")
+        else:
             self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-            self.send_header("Content-Length", str(len(playlist)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl" if is_playlist else "video/mp2t")
+        if is_playlist:
             self.send_header("Cache-Control", "no-cache, no-store")
-            self.end_headers()
-            self.wfile.write(playlist)
-            return
-        if filename.endswith(".ts"):
-            segment = segments.get(filename)
-            if segment is not None:
-                self.send_response(200)
-                self.send_header("Content-Type", "video/mp2t")
-                self.send_header("Content-Length", str(len(segment)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(segment)
-            else:
-                self.send_error(404)
-            return
-        self.send_error(404)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
 
 
-class ReusableHTTPServer(HTTPServer):
-    """HTTP server that can rebind quickly after shutdown."""
+class ReusableHTTPServer(ThreadingHTTPServer):
+    """Serve concurrent HLS requests and expire retired data even without readers."""
 
     allow_reuse_address = True
+
+    def __init__(self, address, cache):
+        self.cache = cache
+        super().__init__(address, HLSHandler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(5)
+        return connection, address
+
+    def service_actions(self):
+        self.cache.expire()
 
 
 def _format_timestamp(timestamp: datetime) -> str:
@@ -221,6 +355,64 @@ class SilenceAudioTrack(AudioStreamTrack):
         return frame
 
 
+@dataclass
+class _RtpDiagnostics:
+    """Count media packets across the distinct DTLS transports of one peer."""
+
+    parsed: Counter = field(default_factory=Counter)
+    rejected: Counter = field(default_factory=Counter)
+    decrypted: int = 0
+    srtp_errors: int = 0
+    monitored: int = 0
+
+    def watch(self, transport) -> None:
+        """Attach per-instance counters before aiortc starts its receive loop."""
+
+        @transport.on("statechange")
+        def on_state_change():
+            if transport.state != "connected":
+                return
+            # aiortc 1.17.2 exposes neither SRTP failures nor routing drops in getStats().
+            try:
+                srtp = transport._rx_srtp
+                router = transport._rtp_router
+                unprotect = srtp.unprotect
+                route = router.route_rtp
+            except AttributeError:
+                LOGGER.debug("RTP diagnostics unavailable for this transport")
+                return
+
+            def count_decryption(data):
+                try:
+                    packet = unprotect(data)
+                except SrtpError, ValueError:
+                    self.srtp_errors += 1
+                    raise
+                self.decrypted += 1
+                return packet
+
+            def count_route(packet):
+                self.parsed[packet.payload_type] += 1
+                receiver = route(packet)
+                if receiver is None:
+                    self.rejected[packet.payload_type] += 1
+                return receiver
+
+            srtp.unprotect = count_decryption
+            router.route_rtp = count_route
+            self.monitored += 1
+
+    def log(self, session_id: str) -> None:
+        """Report totals by RTP payload type without packet contents or addresses."""
+        routed = {pt: count - self.rejected[pt] for pt, count in self.parsed.items()}
+        LOGGER.debug(
+            f"RTP routing for session {session_id} transports={self.monitored} "
+            f"parsed_by_pt={dict(self.parsed)} routed_by_pt={routed} "
+            f"rejected_by_pt={dict(self.rejected)} srtp_errors={self.srtp_errors} "
+            f"parse_errors={self.decrypted - self.parsed.total()}"
+        )
+
+
 class WebRTCHandler:
     """Handles WebRTC connections for Somfy Protect cameras"""
 
@@ -235,6 +427,9 @@ class WebRTCHandler:
         hls_host=DEFAULT_HLS_HOST,
         hls_port=DEFAULT_HLS_PORT,
         webrtc_ip=None,
+        on_video_received=None,
+        hls_cache=None,
+        on_session_failed=None,
     ):
         """
         Initialize WebRTC handler
@@ -247,14 +442,21 @@ class WebRTCHandler:
             hls_host: Address the HLS server binds to
             hls_port: Port the HLS server binds to
             webrtc_ip: Optional forced local IP for WebRTC candidates
+            on_video_received: Optional callback reporting playable video for a session.
+            on_session_failed: Optional callback receiving the failed session ID and reason.
+            hls_cache: Published media and listener to reuse during reconstruction.
         """
         self.mqtt_client = mqtt_client
         self.mqtt_config = mqtt_config
         self.send_websocket = send_websocket_callback
         self.streaming_config = streaming_config
         self.webrtc_ip = webrtc_ip
+        self._on_session_failed = on_session_failed
+        self._failing_sessions = set()
+        self._on_video_received = on_video_received
         self.__class__._instances.add(self)
         self.peer_connections = {}
+        self._rtp_diagnostics = {}
         self.device_sessions = {}
         self._offer_locks = {}
         self._offer_tasks = {}
@@ -270,9 +472,8 @@ class WebRTCHandler:
 
         # HLS HTTP server for go2rtc
         self.hls_muxers = {}  # Store HLS muxers per device_id
-        self.hls_segments = {}  # Store HLS segments and playlists per device_id
-        self.device_segment_indices = {}  # Persistent segment index per device across reconnections
-        self.hls_server = None
+        self.hls_cache = hls_cache if hls_cache is not None else _HLSCache()
+        self.device_segment_indices = self.hls_cache.indices
         self.hls_host = hls_host
         self.hls_port = hls_port
         self.hls_segment_duration = 1  # seconds per segment (shorter to reduce boundary stalls)
@@ -320,7 +521,11 @@ class WebRTCHandler:
                 )
             )
 
-    async def handle_offer(self, message: dict) -> None:
+    def prepare_session(self, session_id: str) -> None:
+        """Allow candidates for an announced session while its offer is pending."""
+        self._pending_candidates.setdefault(session_id, [])
+
+    async def handle_offer(self, message: dict, is_current=None) -> None:
         """Negotiate offers in arrival order for each camera.
 
         Args:
@@ -335,13 +540,20 @@ class WebRTCHandler:
         if session_id in self._offer_tasks:
             return
         self._offer_tasks[session_id] = asyncio.current_task()
-        self._pending_candidates[session_id] = []
+        self._pending_candidates.setdefault(session_id, [])
         lock = self._offer_locks.setdefault(device_id, asyncio.Lock())
         try:
             async with lock:
+                if is_current is not None and not is_current():
+                    return
                 await self._handle_offer(message)
-        except asyncio.CancelledError, OSError, ValueError, RuntimeError:
+        except asyncio.CancelledError:
             await self.close_session(session_id)
+            raise
+        except Exception:
+            await self.close_session(session_id)
+            if self._on_session_failed:
+                self._on_session_failed(session_id, "negotiation_failed")
             raise
         finally:
             self._offer_tasks.pop(session_id, None)
@@ -385,11 +597,10 @@ class WebRTCHandler:
         new_sdp_lines = []
         for line in sdp.splitlines():
             if line.startswith("a=fmtp:") and line.split(":", 1)[1].split(" ", 1)[0] in h264_pts:
-                LOGGER.info("H264 fmtp line: {}".format(line))
                 if "profile-level-id" not in line:
                     # Only add a default when the camera omits it entirely
                     line = line.rstrip() + ";profile-level-id=42e01f"
-                    LOGGER.info("Added default profile-level-id: {}".format(line))
+                    LOGGER.debug("Added default H264 profile-level-id")
             new_sdp_lines.append(line)
         sdp = "\r\n".join(new_sdp_lines)
 
@@ -423,30 +634,72 @@ class WebRTCHandler:
         # Set remote description
         offer = RTCSessionDescription(sdp=sdp, type=offer_type)
         await pc.setRemoteDescription(offer)
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            diagnostics = _RtpDiagnostics()
+            self._rtp_diagnostics[session_id] = diagnostics
+            for transport in {receiver.transport for receiver in pc.getReceivers()}:
+                diagnostics.watch(transport)
         for candidate in self._pending_candidates.pop(session_id, []):
             await self.add_remote_candidate(session_id, candidate)
 
         # Add audio track - silence for MQTT, nothing for go2rtc (let it auto-negotiate)
-        if self.streaming_config != "go2rtc":
+        if has_audio and self.streaming_config != "go2rtc":
             pc.addTrack(SilenceAudioTrack())
             LOGGER.info("[SDP] Added silence audio track (streaming_config={})".format(self.streaming_config))
         else:
-            LOGGER.info("[SDP] No audio track added - go2rtc will receive only")
+            LOGGER.debug("[SDP] No outgoing audio track requested")
 
         # Create answer
         answer = await pc.createAnswer()
 
-        # Modify SDP to use passive DTLS setup
-        modified_sdp = answer.sdp.replace("a=setup:active", "a=setup:passive")
-        answer = RTCSessionDescription(sdp=modified_sdp, type=answer.type)
-
+        answer = self._camera_answer(sdp, answer)
         await pc.setLocalDescription(answer)
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            self._log_video_negotiation("offer", SessionDescription.parse(sdp))
+        negotiated = SessionDescription.parse(answer.sdp)
+        self._log_video_negotiation("answer", negotiated)
+        if negotiated.media and not any(
+            media.kind == "video" and media.port and media.direction in ("sendrecv", "recvonly")
+            for media in negotiated.media
+        ):
+            raise ValueError("Answer does not accept incoming video")
 
         # Wait for ICE gathering
         await self._wait_for_ice_gathering(pc)
 
         # Send answer and candidates
         await self._send_answer_and_candidates(pc, session_id)
+
+    @staticmethod
+    def _log_video_negotiation(side, description):
+        """Log negotiated formats without addresses, credentials or SDP payloads."""
+        if not LOGGER.isEnabledFor(logging.DEBUG):
+            return
+        bundled = {mid for group in description.group if group.semantic == "BUNDLE" for mid in group.items}
+        for media in description.media:
+            if media.kind == "video":
+                formats = [
+                    (
+                        codec.payloadType,
+                        codec.mimeType,
+                        codec.parameters.get("apt"),
+                        codec.parameters.get("profile-level-id"),
+                    )
+                    for codec in media.rtp.codecs
+                ]
+                role = media.dtls.role if media.dtls else None
+                LOGGER.debug(
+                    f"{side} video mid={media.rtp.muxId} enabled={bool(media.port)} direction={media.direction} "
+                    f"bundled={media.rtp.muxId in bundled} dtls_role={role} codecs(pt,name,apt,profile)={formats}"
+                )
+
+    @staticmethod
+    def _camera_answer(offer_sdp, answer):
+        """Prefer the camera-compatible passive role when the offer allows either role."""
+        roles = {line for line in offer_sdp.splitlines() if line.startswith("a=setup:")}
+        if roles == {"a=setup:actpass"}:
+            return RTCSessionDescription(sdp=answer.sdp.replace("a=setup:active", "a=setup:passive"), type=answer.type)
+        return answer
 
     def _setup_event_handlers(self, pc, session_id, site_id, device_id):
         """Setup event handlers for peer connection"""
@@ -456,7 +709,7 @@ class WebRTCHandler:
             LOGGER.info("ICE connection state is {}".format(pc.iceConnectionState))
             if pc.iceConnectionState == "failed":
                 LOGGER.error("ICE connection failed")
-                await self.close_session(session_id)
+                await self.fail_session(session_id, "ice_failed")
             elif pc.iceConnectionState == "connected":
                 LOGGER.info("ICE connection established successfully!")
 
@@ -469,24 +722,29 @@ class WebRTCHandler:
             LOGGER.info("Connection state is {}".format(pc.connectionState))
             if pc.connectionState == "connected":
                 LOGGER.info("WebRTC connection established")
-                await self._request_keyframe(pc)
+                task = asyncio.create_task(self._request_keyframe(pc))
+                self.active_tasks.add(task)
+                task.add_done_callback(self.active_tasks.discard)
             elif pc.connectionState == "failed":
                 LOGGER.error("WebRTC connection failed")
-                await self.close_session(session_id)
-
-        @pc.on("icecandidate")
-        async def on_icecandidate(candidate):
-            if candidate:
-                LOGGER.info("New local ICE candidate generated: {}".format(candidate.candidate))
-                self._send_ice_candidate(candidate, session_id)
-            else:
-                LOGGER.info("All local ICE candidates have been generated (end-of-candidates)")
+                await self.fail_session(
+                    session_id, "ice_failed" if pc.iceConnectionState == "failed" else "connection_failed"
+                )
 
         @pc.on("track")
         async def on_track(track):
             if self.device_sessions.get(device_id) != session_id:
                 return
             LOGGER.info("[TRACK] Received {} track (id={})".format(track.kind, track.id))
+            if self.streaming_config == "go2rtc" and track.kind in ("audio", "video"):
+                try:
+                    if device_id not in self.hls_muxers:
+                        self._init_hls_muxer(device_id)
+                    if self.hls_server is None:
+                        self._start_hls_server(device_id)
+                except OSError:
+                    await self.fail_session(session_id, "hls_listener_failed")
+                    return
             if track.kind == "video":
                 if self.streaming_config == "mqtt":
                     LOGGER.info("Video track started, processing frames and publishing to MQTT")
@@ -494,10 +752,16 @@ class WebRTCHandler:
                         f"{self.mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device_id}/snapshot"
                     )
                     frame_skip_counter = 0
+                    frame_deadline = time.monotonic() + HLS_TRACK_WAIT_SECONDS
                     try:
                         while True:
                             try:
-                                frame = await track.recv()
+                                remaining = frame_deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError
+                                frame = await asyncio.wait_for(track.recv(), timeout=remaining)
+                                if self.device_sessions.get(device_id) != session_id:
+                                    return
                                 LOGGER.debug(
                                     "Video frame received: {}, size={}x{}".format(
                                         frame,
@@ -525,9 +789,11 @@ class WebRTCHandler:
                                         byte_arr,
                                     )
                                     publish_snapshot_bytes(*snapshot_args)
+                                    frame_deadline = time.monotonic() + HLS_VIDEO_TIMEOUT
+                                    self._notify_video_received(device_id)
                                     LOGGER.debug("Published frame to MQTT topic: {}".format(topic))
                                     frame_skip_counter = 0
-                                except (OSError, ValueError, RuntimeError) as e:
+                                except (av.FFmpegError, OSError, ValueError, RuntimeError) as e:
                                     frame_skip_counter += 1
                                     # Skip frames with decoding errors (especially at start due to missing SPS/PPS)
                                     if frame_skip_counter <= 10:
@@ -540,23 +806,19 @@ class WebRTCHandler:
                                     else:
                                         LOGGER.error("Multiple frame decoding failures: {}".format(e))
 
+                            except TimeoutError, MediaStreamError:
+                                await self.fail_session(session_id, "video_stalled")
+                                return
                             except (OSError, ValueError, RuntimeError) as e:
                                 LOGGER.error("Error receiving video frame: {}".format(e))
-                                await asyncio.sleep(0.1)
+                                await self.fail_session(session_id, "video_receive_failed")
+                                return
 
                     except (OSError, ValueError, RuntimeError) as e:
                         LOGGER.error("Error receiving video frames: {}".format(e))
 
                 elif self.streaming_config == "go2rtc":
                     LOGGER.info("Video track started, streaming HLS for go2rtc")
-
-                    # Start HLS HTTP server if not already running
-                    if self.hls_server is None:
-                        self._start_hls_server(device_id)
-
-                    # Initialize HLS muxer for this device
-                    if device_id not in self.hls_muxers:
-                        self._init_hls_muxer(device_id)
 
                     # Store video track and start reading
                     self.hls_muxers[device_id]["video_track"] = track
@@ -574,13 +836,6 @@ class WebRTCHandler:
             elif track.kind == "audio":
                 if self.streaming_config == "go2rtc":
                     LOGGER.info("[TRACK] Audio track received! Starting audio reader task")
-                    # Initialize HLS muxer if not exists
-                    if device_id not in self.hls_muxers:
-                        LOGGER.info("[AUDIO] Creating new muxer for device {}".format(device_id))
-                        self._init_hls_muxer(device_id)
-                    else:
-                        LOGGER.info("[AUDIO] Using existing muxer for device {}".format(device_id))
-
                     # Store audio track and start reading
                     self.hls_muxers[device_id]["audio_track"] = track
                     task = asyncio.create_task(self._read_audio_frames(device_id, track))
@@ -605,6 +860,8 @@ class WebRTCHandler:
                         pc.connectionState,
                     )
                 )
+                if self.peer_connections.get(session_id) is not pc:
+                    return
                 if pc.iceConnectionState in ["connected", "completed"]:
                     LOGGER.info("ICE connection successful!")
                     return
@@ -612,7 +869,7 @@ class WebRTCHandler:
                 LOGGER.warning(
                     "ICE connection timeout - state stuck at {}, closing connection".format(pc.iceConnectionState)
                 )
-                await pc.close()
+                await self.fail_session(session_id, "ice_failed")
 
         task = asyncio.create_task(check_ice_connection_state())
         self.active_tasks.add(task)
@@ -652,7 +909,8 @@ class WebRTCHandler:
             "answer": {"type": pc.localDescription.type, "sdp": clean_answer_sdp},
             "forward": True,
         }
-        self.send_websocket(response)
+        if self.send_websocket(response) is False:
+            raise ConnectionError("Unable to send WebRTC answer")
         LOGGER.info("Answer sent")
 
         # Send ICE candidates separately
@@ -680,29 +938,10 @@ class WebRTCHandler:
                         },
                         "forward": True,
                     }
-                    self.send_websocket(candidate_msg)
-                    LOGGER.info(
-                        "Sent ICE candidate for mid={}: {}...".format(
-                            current_mid,
-                            candidate_str[:50],
-                        )
-                    )
+                    if self.send_websocket(candidate_msg) is False:
+                        raise ConnectionError("Unable to send WebRTC candidate")
 
         LOGGER.info("All ICE candidates sent via trickle ICE")
-
-    def _send_ice_candidate(self, candidate, session_id):
-        """Send ICE candidate via WebSocket"""
-        message = {
-            "key": "video.webrtc.candidate",
-            "session_id": session_id,
-            "candidate": {
-                "sdpMid": candidate.sdpMid,
-                "sdpMLineIndex": candidate.sdpMLineIndex,
-                "sdp": candidate.candidate,
-            },
-            "forward": True,
-        }
-        self.send_websocket(message)
 
     async def add_remote_candidate(self, session_id, candidate_data):
         """
@@ -716,12 +955,17 @@ class WebRTCHandler:
             LOGGER.warning("Missing session_id or candidate data")
             return
 
-        if session_id in self._pending_candidates:
-            self._pending_candidates[session_id].append(candidate_data)
-            return
         pc = self.peer_connections.get(session_id)
+        if session_id in self._pending_candidates:
+            pending = self._pending_candidates[session_id]
+            # shortcut: cap queued candidates per session, revisit if real cameras exceed it.
+            if len(pending) < 128:
+                pending.append(candidate_data)
+            else:
+                LOGGER.warning("Too many pending ICE candidates for session {}".format(session_id))
+            return
         if not pc:
-            LOGGER.warning("No peer connection found for session {}".format(session_id))
+            LOGGER.debug("Ignoring ICE candidate for closed or unknown session")
             return
 
         try:
@@ -743,18 +987,131 @@ class WebRTCHandler:
         except (AssertionError, TypeError, ValueError, RuntimeError) as e:
             LOGGER.error(f"Failed to add remote ICE candidate: {e}")
 
+    def _notify_video_received(self, device_id: str) -> None:
+        """Report progress to the owner whenever a frame or segment is published."""
+        if not self._on_video_received:
+            return
+        session_id = self.device_sessions.get(device_id)
+        if session_id:
+            self._on_video_received(session_id)
+
     @staticmethod
-    async def _request_keyframe(pc) -> None:
-        """Send a PLI for every video SSRC received recently."""
-        for transceiver in pc.getTransceivers():
-            if transceiver.kind != "video":
-                continue
-            receiver = transceiver.receiver
-            for source in receiver.getSynchronizationSources():
+    async def _send_pli_to_video_receivers(video_receivers, primary_by_rtx) -> bool:
+        """Send a PLI for every video SSRC available on the given receivers."""
+        sent = False
+        for receiver in video_receivers:
+            for ssrc in {
+                primary_by_rtx.get(source.source, source.source) for source in receiver.getSynchronizationSources()
+            }:
                 try:
-                    await receiver._send_rtcp_pli(source.source)  # pylint: disable=protected-access
+                    LOGGER.debug("Requesting a video keyframe on the primary RTP source")
+                    await receiver._send_rtcp_pli(ssrc)  # pylint: disable=protected-access
+                    sent = True
                 except Exception as e:  # pylint: disable=broad-exception-caught
                     LOGGER.debug("PLI send skipped: {}".format(e))
+        return sent
+
+    @classmethod
+    async def _request_keyframe(cls, pc) -> None:
+        """Wait briefly for a video SSRC and send a PLI once available."""
+        description = getattr(pc, "remoteDescription", None)
+        primary_by_rtx = {}
+        if description:
+            for media in SessionDescription.parse(description.sdp).media:
+                if media.kind == "video":
+                    for group in media.ssrc_group:
+                        if group.semantic == "FID" and len(group.items) == 2:
+                            primary_by_rtx[group.items[1]] = group.items[0]
+        deadline = time.monotonic() + PLI_WAIT_SECONDS
+        while True:
+            if getattr(pc, "connectionState", None) in ("closed", "failed"):
+                return
+            video_receivers = [t.receiver for t in pc.getTransceivers() if t.kind == "video"]
+            if not video_receivers:
+                return
+            if await cls._send_pli_to_video_receivers(video_receivers, primary_by_rtx):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                LOGGER.debug("Timed out waiting for video SSRC before sending PLI")
+                return
+            await asyncio.sleep(min(PLI_POLL_INTERVAL, remaining))
+
+    async def fail_session(self, session_id: str, reason: str) -> None:
+        """Release one failed session and notify its WebSocket owner once."""
+        pc = self.peer_connections.get(session_id)
+        if pc is None or session_id in self._failing_sessions:
+            return
+        self._failing_sessions.add(session_id)
+        try:
+            if reason in ("ice_failed", "connection_failed") or LOGGER.isEnabledFor(logging.DEBUG):
+                ice_reason = await self.ice_failure_reason(session_id)
+                if reason in ("ice_failed", "connection_failed") and ice_reason:
+                    reason = ice_reason
+            if self.peer_connections.get(session_id) is pc:
+                try:
+                    await self.close_session(session_id)
+                finally:
+                    if self._on_session_failed:
+                        self._on_session_failed(session_id, reason)
+        finally:
+            self._failing_sessions.discard(session_id)
+
+    async def ice_failure_reason(self, session_id: str) -> str | None:
+        """Read ICE evidence before a local timeout or a remote hang-up closes the peer."""
+        pc = self.peer_connections.get(session_id)
+        if pc is None:
+            return None
+        return await self._session_statistics(session_id, pc)
+
+    async def _session_statistics(self, session_id, pc) -> str | None:
+        diagnostics = self._rtp_diagnostics.pop(session_id, None)
+        try:
+            if pc.iceConnectionState in ("connected", "completed") and not LOGGER.isEnabledFor(logging.DEBUG):
+                return None
+            report = await asyncio.wait_for(pc.getStats(), timeout=1)
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(f"Media statistics for session {session_id}, ICE state={pc.iceConnectionState}")
+                media_stats = [s for s in report.values() if s.type == "inbound-rtp"]
+                if not any(s.kind == "video" for s in media_stats):
+                    LOGGER.debug("No inbound video RTP stream reported for this session")
+                for stat in media_stats:
+                    LOGGER.debug(
+                        f"Inbound {stat.kind} packets={stat.packetsReceived} bytes={stat.bytesReceived} "
+                        f"lost={stat.packetsLost} jitter={stat.jitter} NACK={stat.nackCount}"
+                    )
+                senders = [s for s in report.values() if s.type == "remote-outbound-rtp"]
+                if not any(s.kind == "video" for s in senders):
+                    LOGGER.debug("Sender report video unavailable")
+                for stat in senders:
+                    LOGGER.debug(f"Sender report {stat.kind} packets={stat.packetsSent} bytes={stat.bytesSent}")
+            if self._ice_without_inbound(pc, report):
+                return "ice_no_inbound"
+        except (TimeoutError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as e:
+            LOGGER.debug(f"Media statistics unavailable: {type(e).__name__}")
+        finally:
+            if diagnostics is not None:
+                diagnostics.log(session_id)
+        return None
+
+    @staticmethod
+    def _ice_without_inbound(pc, report) -> bool:
+        """Recognize completed STUN discovery followed only by unanswered ICE checks."""
+        has_srflx = pc.localDescription is not None and any(
+            line.startswith("a=candidate:") and " typ srflx" in line for line in pc.localDescription.sdp.splitlines()
+        )
+        pairs = [stat for stat in report.values() if stat.type == "candidate-pair"]
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                f"ICE recovery evidence: gathering={pc.iceGatheringState} state={pc.iceConnectionState} "
+                f"srflx={has_srflx} checks(sent,requests_received,responses_received)="
+                f"{[(p.requestsSent, p.requestsReceived, p.responsesReceived) for p in pairs]}"
+            )
+        if pc.iceGatheringState != "complete" or pc.iceConnectionState in ("connected", "completed") or not has_srflx:
+            return False
+        return any(pair.requestsSent > 0 for pair in pairs) and all(
+            pair.requestsReceived == pair.responsesReceived == 0 for pair in pairs
+        )
 
     async def close_session(self, session_id):
         """
@@ -775,10 +1132,14 @@ class WebRTCHandler:
                 self.device_sessions.pop(device_id, None)
                 await self._reset_hls_muxer(device_id)
         if pc is not None:
-            await pc.close()
+            try:
+                if session_id in self._rtp_diagnostics:
+                    await self._session_statistics(session_id, pc)
+            finally:
+                await pc.close()
             LOGGER.info(f"Closed and removed peer connection for session {session_id}")
 
-    async def cleanup(self):
+    async def cleanup(self, preserve_hls=False):
         """
         Cleanup all WebRTC resources - peer connections, tasks, HLS server, etc.
         Should be called when shutting down the handler.
@@ -814,45 +1175,22 @@ class WebRTCHandler:
         # Clear TURN configs
         if hasattr(self, "turn_configs"):
             self.turn_configs.clear()
+        self._pending_candidates.clear()
 
-        # Clear HLS resources (close open containers and remove temp dirs)
-        if hasattr(self, "hls_muxers"):
-            for dev_id, muxer_data in self.hls_muxers.items():
-                # Close any open PyAV container
-                container = muxer_data.get("container")
-                if container is not None:
-                    try:
-                        container.close()
-                        LOGGER.debug("Closed open container for device {}".format(dev_id))
-                    except (OSError, RuntimeError, ValueError) as e:
-                        LOGGER.debug("Error closing container for device {}: {}".format(dev_id, e))
-                # Remove temp directory
-                temp_dir = muxer_data.get("temp_dir")
-                if temp_dir and os.path.isdir(temp_dir):
-                    try:
-                        shutil.rmtree(temp_dir)
-                        LOGGER.debug("Removed temp dir {}".format(temp_dir))
-                    except OSError as e:
-                        LOGGER.debug("Error removing temp dir {}: {}".format(temp_dir, e))
-            self.hls_muxers.clear()
-        if hasattr(self, "hls_segments"):
-            self.hls_segments.clear()
-
-        # Stop HLS server if running
-        if hasattr(self, "hls_server") and self.hls_server:
-            try:
-                self.hls_server.shutdown()
-                self.hls_server.server_close()
-                self.hls_server = None
-                LOGGER.info("HLS server stopped")
-            except (OSError, RuntimeError) as e:
-                LOGGER.error("Error stopping HLS server: {}".format(e))
+        for device_id in list(self.hls_muxers):
+            await self._reset_hls_muxer(device_id)
+        if not preserve_hls:
+            await asyncio.to_thread(self.hls_cache.close)
 
         LOGGER.info("WebRTC handler cleanup completed")
 
+    @property
+    def hls_server(self):
+        """Return the listener shared with a replacement handler."""
+        return self.hls_cache.server
+
     def _start_hls_server(self, device_id=None):
         """Start HTTP server for HLS streaming"""
-        HLSHandler.handler = self
         if self.hls_server:
             if device_id:
                 LOGGER.info(
@@ -871,13 +1209,13 @@ class WebRTCHandler:
                 )
             return
         try:
-            server = ReusableHTTPServer((self.hls_host, self.hls_port), HLSHandler)
+            server = ReusableHTTPServer((self.hls_host, self.hls_port), self.hls_cache)
         except OSError as e:
             LOGGER.error("Unable to start HLS HTTP server on {}:{}: {}".format(self.hls_host, self.hls_port, e))
             raise
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        self.hls_server = server
+        self.hls_cache.server = server
         if device_id:
             LOGGER.info(
                 "HLS HTTP server started on http://{}:{}/{}/playlist.m3u8".format(
@@ -892,12 +1230,8 @@ class WebRTCHandler:
             )
 
     async def _reset_hls_muxer(self, device_id: str) -> None:
-        """Stop device tasks and release their temporary HLS files.
-
-        hls_segments is intentionally left intact so the HTTP server can
-        still serve any in-flight playlist or segment requests until the
-        next session overwrites it via _init_hls_muxer.
-        """
+        """Withdraw the manifest and release device tasks and temporary files."""
+        self.hls_cache.withdraw(device_id)
         muxer = self.hls_muxers.pop(device_id, None)
         if muxer is None:
             return
@@ -908,7 +1242,7 @@ class WebRTCHandler:
         if container is not None:
             try:
                 container.close()
-            except (OSError, RuntimeError, ValueError) as e:
+            except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
                 LOGGER.warning(f"Unable to close HLS container for {device_id}: {e}")
         try:
             shutil.rmtree(muxer["temp_dir"])
@@ -919,11 +1253,7 @@ class WebRTCHandler:
         """Initialize HLS muxer for a device"""
         # Create temporary directory for HLS segments
         temp_dir = tempfile.mkdtemp(prefix=f"hls_{device_id}_")
-        # Overwrite any stale segments from a previous session immediately
-        # so the HTTP server does not serve old data for the new session.
-        self.hls_segments[device_id] = {
-            "playlist": b"",
-        }
+        self.hls_cache.register(device_id)
 
         starting_index = self.device_segment_indices.get(device_id, 0)
         self.hls_muxers[device_id] = {
@@ -940,18 +1270,20 @@ class WebRTCHandler:
             "segment_index": starting_index,
             "segment_start_time": None,
             "current_segment_path": None,
-            "frame_count": 0,
             "audio_pts": 0,
-            "video_pts": 0,
             "video_first_time": None,
             "video_ready": False,
             "audio_ready": False,
             "audio_failed": False,
             "stopped": False,
             "tasks": set(),
-            "no_frame_retries": 0,
-            "segments": [],
-            "segment_durations": {},
+            "video_last_frame": None,
+            "last_publication": None,
+            "session_id": self.device_sessions.get(device_id),
+            "discontinuity": True,
+            "packet_start": None,
+            "packet_end": None,
+            "video_muxed": False,
         }
 
         # Start the muxer task
@@ -979,8 +1311,10 @@ class WebRTCHandler:
                 try:
                     muxer = self.hls_muxers.get(device_id)
                     if muxer:
+                        muxer["video_last_frame"] = _hls_time()
                         if muxer.get("video_info") is None:
                             muxer["video_info"] = (frame.width, frame.height)
+                            LOGGER.debug(f"First decoded HLS video frame for {device_id}: {frame.width}x{frame.height}")
                         muxer["video_queue"].put_nowait((frame, received_at))
                         muxer["video_ready"] = True
                 except asyncio.QueueFull:
@@ -990,7 +1324,7 @@ class WebRTCHandler:
             if muxer:
                 muxer["stopped"] = True
             LOGGER.info("Video stream ended for device {}".format(device_id))
-        except (OSError, RuntimeError, ValueError) as e:
+        except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
             LOGGER.error("Error reading video frames: {}".format(e))
 
     async def _read_audio_frames(self, device_id, track):
@@ -998,13 +1332,19 @@ class WebRTCHandler:
         LOGGER.info("[AUDIO] Audio track started for device {}".format(device_id))
         try:
             first_frame = True
-            audio_frame_count = 0
+            last_received = None
             error_count = 0
 
             while True:
                 try:
                     frame = await asyncio.wait_for(track.recv(), timeout=2.0)
-                    audio_frame_count += 1
+                    received = time.monotonic()
+                    resumed_at = (
+                        received
+                        if last_received is not None and received - last_received >= AUDIO_PAUSE_SECONDS
+                        else None
+                    )
+                    last_received = received
                     error_count = 0  # Reset error counter on success
 
                     if first_frame:
@@ -1023,7 +1363,7 @@ class WebRTCHandler:
                         if muxer.get("audio_info") is None:
                             muxer["audio_info"] = (len(frame.layout.channels), frame.sample_rate)
                         try:
-                            muxer["audio_queue"].put_nowait(frame)
+                            muxer["audio_queue"].put_nowait((frame, resumed_at))
                             muxer["audio_ready"] = True
                         except asyncio.QueueFull:
                             pass  # Drop frame silently if queue is full
@@ -1085,24 +1425,18 @@ class WebRTCHandler:
         LOGGER.info("HLS muxer task started for device {}".format(device_id))
 
         try:
-            # Wait for video track to arrive (mandatory) and audio (best effort)
-            wait_start = time.time()
+            wait_start = _hls_time()
             while not muxer["video_ready"]:
-                elapsed = time.time() - wait_start
-                if elapsed > HLS_TRACK_WAIT_SECONDS:
-                    LOGGER.error("[TRACKS] Timeout waiting for video track (>{:.1f}s), aborting muxer".format(elapsed))
-                    session_id = self.device_sessions.get(device_id)
-                    if session_id:
-                        # Separate task: close_session cancels this muxer task and awaits it
-                        task = asyncio.create_task(self.close_session(session_id))
-                        self.active_tasks.add(task)
-                        task.add_done_callback(self.active_tasks.discard)
+                if _hls_time() - wait_start >= HLS_TRACK_WAIT_SECONDS:
+                    self._fail_hls_session(muxer, "video_stalled")
                     return
                 await asyncio.sleep(0.1)
 
-            # Give audio up to 1s but continue without it if absent
-            wait_start = time.time()
-            while not muxer["audio_ready"] and (time.time() - wait_start) < 1:
+            first_frame = muxer["video_last_frame"]
+            if first_frame is None:
+                first_frame = _hls_time()
+            wait_start = _hls_time()
+            while not muxer["audio_ready"] and _hls_time() - wait_start < 1:
                 await asyncio.sleep(0.1)
 
             LOGGER.info(
@@ -1115,9 +1449,16 @@ class WebRTCHandler:
             audio_no_stream_warns = 0
 
             while True:
-                if muxer.get("stopped"):
+                if muxer["stopped"]:
+                    self._fail_hls_session(muxer, "video_receive_failed")
                     return
-                current_time = time.time()
+                current_time = _hls_time()
+                if (
+                    current_time - (muxer["video_last_frame"] or first_frame) >= HLS_VIDEO_TIMEOUT
+                    or current_time - (muxer["last_publication"] or first_frame) >= HLS_VIDEO_TIMEOUT
+                ):
+                    self._fail_hls_session(muxer, "video_stalled")
+                    return
 
                 # Initialize segment if needed
                 if muxer["container"] is None:
@@ -1128,7 +1469,7 @@ class WebRTCHandler:
 
                 # Check if we need to close current segment
                 if (
-                    muxer["segment_start_time"]
+                    muxer["segment_start_time"] is not None
                     and (current_time - muxer["segment_start_time"]) >= self.hls_segment_duration
                 ):
                     await self._close_hls_segment(device_id)
@@ -1163,41 +1504,39 @@ class WebRTCHandler:
                         # Wall-clock PTS: use actual elapsed time since first frame
                         if muxer.get("video_first_time") is None:
                             muxer["video_first_time"] = time.monotonic()
-                            muxer["video_pts"] = 0
                         elapsed = time.monotonic() - muxer["video_first_time"]
                         video_frame.pts = int(elapsed * 90000)
                         # The timestamp overlay creates a frame without a time base.
                         video_frame.time_base = Fraction(1, 90000)
-                        muxer["video_pts"] = video_frame.pts
                         for packet in muxer["video_stream"].encode(video_frame):
-                            muxer["container"].mux(packet)
-                        muxer["frame_count"] += 1
-                    except (OSError, RuntimeError, ValueError) as e:
+                            self._mux_hls_packet(muxer, packet, is_video=True)
+                    except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
                         LOGGER.warning("Error encoding video: {}".format(e))
 
                 # Audio arrives more often than video, so drain every queued frame.
-                for audio_frame in audio_frames:
+                for audio_frame, resumed_at in audio_frames:
                     if muxer.get("audio_failed"):
                         continue
 
                     if muxer["audio_stream"]:
                         try:
-                            # Reformat audio if needed
-                            if audio_frame.format.name != "s16":
-                                LOGGER.debug("[AUDIO] Reformatting from {} to s16".format(audio_frame.format.name))
-                                audio_frame = audio_frame.reformat(format="s16")
-
-                            audio_frame.pts = muxer.get("audio_pts", 0)
+                            if resumed_at is not None and muxer["video_first_time"] is not None:
+                                # Keep the sample clock through jitter, but skip time lost in an input pause.
+                                elapsed = resumed_at - muxer["video_first_time"]
+                                resumed_pts = int(elapsed * audio_frame.sample_rate)
+                                muxer["audio_pts"] = max(muxer["audio_pts"], resumed_pts)
+                            audio_frame.time_base = Fraction(1, audio_frame.sample_rate)
+                            audio_frame.pts = muxer["audio_pts"]
                             muxer["audio_pts"] = audio_frame.pts + (audio_frame.samples or 0)
 
                             packets = list(muxer["audio_stream"].encode(audio_frame))
                             if packets:
                                 for packet in packets:
-                                    muxer["container"].mux(packet)
+                                    self._mux_hls_packet(muxer, packet)
                                 LOGGER.debug("[AUDIO] Encoded frame into {} packets".format(len(packets)))
                             else:
                                 LOGGER.debug("[AUDIO] No packets produced")
-                        except (OSError, RuntimeError, ValueError) as e:
+                        except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
                             LOGGER.error("[AUDIO] Encoding error: {}".format(e), exc_info=True)
                     else:
                         audio_no_stream_warns += 1
@@ -1208,274 +1547,129 @@ class WebRTCHandler:
                 if not video_frame and not audio_frames:
                     await asyncio.sleep(0.001)
 
-        except (OSError, RuntimeError, ValueError) as e:
-            LOGGER.error("Error in HLS muxer task: {}".format(e))
-            LOGGER.exception("Details:")
+        except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
+            LOGGER.error(f"Error in HLS muxer task for {device_id}: {e}")
+            self._fail_hls_session(muxer, "hls_muxer_failed")
+
+    def _fail_hls_session(self, muxer, reason):
+        session_id = muxer["session_id"]
+        if session_id is not None:
+            # The failure path cancels and joins the muxer task.
+            task = asyncio.create_task(self.fail_session(session_id, reason))
+            self.active_tasks.add(task)
+            task.add_done_callback(self.active_tasks.discard)
 
     async def _create_hls_segment(self, device_id):
-        """Create a new HLS segment"""
+        """Open a new segment with the available track parameters."""
         muxer = self.hls_muxers.get(device_id)
-        if not muxer:
+        if not muxer or muxer["video_info"] is None:
             return
 
         segment_index = muxer["segment_index"]
-        segment_filename = f"segment{segment_index}.ts"
-        segment_path = f"{muxer['temp_dir']}/{segment_filename}"
-
-        # Create container
-        container = av.open(segment_path, "w", format="mpegts")
-
-        # Add video stream if ready
-        if muxer["video_ready"]:
-            try:
-                width = height = None
-                if muxer.get("video_info") is not None:
-                    width, height = muxer["video_info"]
-
-                if width is None:
-                    # Wait up to 0.2 seconds for a video frame to get correct dimensions
-                    video_frame = None
-                    wait_count = 0
-                    while wait_count < 40 and not video_frame:
-                        try:
-                            video_item = muxer["video_queue"].get_nowait()
-                            if isinstance(video_item, tuple):
-                                video_frame, _ = video_item
-                            else:
-                                video_frame = video_item
-                        except asyncio.QueueEmpty:
-                            await asyncio.sleep(0.005)
-                            wait_count += 1
-
-                    if not video_frame:
-                        LOGGER.warning("Video ready but no frame available to start segment; retrying later")
-                        container.close()
-                        muxer["no_frame_retries"] += 1
-                        muxer["container"] = None
-                        await asyncio.sleep(min(0.5, 0.05 * muxer["no_frame_retries"]))
-                        return
-                    muxer["no_frame_retries"] = 0
-
-                    width = video_frame.width
-                    height = video_frame.height
-                    muxer["video_info"] = (width, height)
-                    # Put the frame back in the queue (safe: we just removed one)
-                    try:
-                        muxer["video_queue"].put_nowait(video_frame)
-                    except asyncio.QueueFull:
-                        LOGGER.debug("[VIDEO] Queue full when returning peeked frame, frame will be skipped")
-
-                # Force a stable framerate to avoid mis-detected 120fps and segment glitches
-                fps = 30
-                gop = int(self.hls_segment_duration * fps)
-                LOGGER.debug(
-                    "[VIDEO] Creating video stream {}x{} @ {:.2f}fps (gop={})".format(
-                        width,
-                        height,
-                        fps,
-                        gop,
-                    )
-                )
-
-                video_stream = container.add_stream("libx264", rate=fps)
-                video_stream.width = width
-                video_stream.height = height
-                video_stream.pix_fmt = "yuv420p"
-                video_stream.time_base = Fraction(1, 90000)
-                video_stream.codec_context.time_base = Fraction(1, 90000)
-                video_stream.options = {
-                    "preset": "ultrafast",
-                    "tune": "zerolatency",
-                    "g": str(gop),
-                    "keyint": str(gop),
-                    "min-keyint": str(gop),
-                    "scenecut": "0",
-                    "bf": "0",
-                    "bframes": "0",
-                    "x264-params": (
-                        f"keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0:force-idr=1:aud=1:force-cfr=1"
-                    ),
-                }
-                muxer["video_stream"] = video_stream
-            except (OSError, RuntimeError, ValueError) as e:
-                LOGGER.warning("Error adding video stream: {}".format(e))
-                try:
-                    container.close()
-                except OSError, RuntimeError:
-                    pass
-                muxer["container"] = None
-                return
-
-        # Add audio stream if ready and not previously failed
-        if muxer["audio_ready"] and not muxer.get("audio_failed"):
-            try:
-                num_channels = sample_rate = None
-                if muxer.get("audio_info") is not None:
-                    num_channels, sample_rate = muxer["audio_info"]
-
-                if num_channels is None:
-                    # Wait up to 1 second for an audio frame to get correct parameters
-                    audio_frame = None
-                    wait_count = 0
-                    while wait_count < 100 and not audio_frame:
-                        try:
-                            audio_frame = muxer["audio_queue"].get_nowait()
-                        except asyncio.QueueEmpty:
-                            await asyncio.sleep(0.01)
-                            wait_count += 1
-
-                    if audio_frame:
-                        num_channels = len(audio_frame.layout.channels)
-                        sample_rate = audio_frame.sample_rate
-                        muxer["audio_info"] = (num_channels, sample_rate)
-                        try:
-                            muxer["audio_queue"].put_nowait(audio_frame)
-                        except asyncio.QueueFull:
-                            LOGGER.debug("[AUDIO] Queue full when returning peeked frame, frame will be skipped")
-
-                if num_channels is not None:
-                    LOGGER.debug(
-                        "[AUDIO] Creating audio stream: {}ch @ {}Hz".format(
-                            num_channels,
-                            sample_rate,
-                        )
-                    )
-
-                    try:
-                        audio_stream = container.add_stream("aac", rate=sample_rate)
-                        audio_stream.layout = "mono" if num_channels == 1 else "stereo"
-                        audio_stream.time_base = Fraction(1, sample_rate)
-                        muxer["audio_stream"] = audio_stream
-                    except OSError, RuntimeError, ValueError:
-                        # Fallback to MP3 if AAC fails
-                        try:
-                            audio_stream = container.add_stream("libmp3lame", rate=sample_rate)
-                            audio_stream.layout = "mono" if num_channels == 1 else "stereo"
-                            audio_stream.time_base = Fraction(1, sample_rate)
-                            muxer["audio_stream"] = audio_stream
-                            LOGGER.info("[AUDIO] Using MP3 codec (AAC unavailable)")
-                        except (OSError, RuntimeError, ValueError) as e:
-                            LOGGER.error("[AUDIO] Failed to create audio stream: {}".format(e))
-                            muxer["audio_stream"] = None
-                            muxer["audio_failed"] = True
-            except (OSError, RuntimeError, ValueError) as e:
-                LOGGER.error("[AUDIO] Error adding audio stream: {}".format(e))
-                muxer["audio_failed"] = True
-
+        segment_path = Path(muxer["temp_dir"]) / f"segment{segment_index}.ts"
+        container = av.open(str(segment_path), "w", format="mpegts")
+        # Give cleanup ownership as soon as the container opens.
         muxer["container"] = container
         muxer["current_segment_path"] = segment_path
-        muxer["segment_start_time"] = time.time()
         muxer["segment_index"] += 1
         self.device_segment_indices[device_id] = muxer["segment_index"]
-        muxer["frame_count"] = 0
+
+        width, height = muxer["video_info"]
+        fps = 30
+        gop = int(self.hls_segment_duration * fps)
+        video_stream = container.add_stream("libx264", rate=fps)
+        video_stream.width = width
+        video_stream.height = height
+        video_stream.pix_fmt = "yuv420p"
+        video_stream.time_base = Fraction(1, 90000)
+        video_stream.codec_context.time_base = Fraction(1, 90000)
+        video_stream.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "g": str(gop),
+            "keyint": str(gop),
+            "min-keyint": str(gop),
+            "scenecut": "0",
+            "bf": "0",
+            "bframes": "0",
+            "x264-params": f"keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0:force-idr=1:aud=1:force-cfr=1",
+        }
+        muxer["video_stream"] = video_stream
+
+        if muxer["audio_ready"] and not muxer["audio_failed"] and muxer["audio_info"] is not None:
+            num_channels, sample_rate = muxer["audio_info"]
+            try:
+                audio_stream = container.add_stream("aac", rate=sample_rate)
+            except av.FFmpegError, OSError, RuntimeError, ValueError:
+                try:
+                    audio_stream = container.add_stream("libmp3lame", rate=sample_rate)
+                except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
+                    LOGGER.warning(f"Unable to create HLS audio stream: {e}")
+                    muxer["audio_failed"] = True
+            if not muxer["audio_failed"]:
+                audio_stream.layout = "mono" if num_channels == 1 else "stereo"
+                audio_stream.time_base = Fraction(1, sample_rate)
+                muxer["audio_stream"] = audio_stream
+
+        muxer["segment_start_time"] = _hls_time()
+        muxer["packet_start"] = None
+        muxer["packet_end"] = None
+        muxer["video_muxed"] = False
+
+    @staticmethod
+    def _mux_hls_packet(muxer, packet, *, is_video=False):
+        muxer["container"].mux(packet)
+        if is_video:
+            muxer["video_muxed"] = True
+        if packet.pts is None or packet.time_base is None:
+            return
+        start = packet.pts * packet.time_base
+        duration = packet.duration * packet.time_base
+        if not duration and is_video:
+            duration = 1 / packet.stream.average_rate
+        end = start + duration
+        first, last = muxer["packet_start"], muxer["packet_end"]
+        muxer["packet_start"] = start if first is None else min(first, start)
+        muxer["packet_end"] = end if last is None else max(last, end)
 
     async def _close_hls_segment(self, device_id):
-        """Close current HLS segment and update playlist"""
+        """Finalize one segment and publish it only if it contains usable video."""
         muxer = self.hls_muxers.get(device_id)
-        if not muxer or not muxer["container"]:
+        if not muxer or muxer["container"] is None:
             return
-
+        container = muxer["container"]
+        path = muxer["current_segment_path"]
         try:
-            # Flush encoders
-            if muxer["video_stream"]:
-                video_packets = list(muxer["video_stream"].encode(None))
-                for packet in video_packets:
-                    muxer["container"].mux(packet)
-                LOGGER.debug("[VIDEO] Flushed {} packets".format(len(video_packets)))
+            tracks = []
+            try:
+                for kind in ("video", "audio"):
+                    stream = muxer[f"{kind}_stream"]
+                    if stream is not None:
+                        tracks.append(stream.codec_context.name)
+                        for packet in stream.encode(None):
+                            self._mux_hls_packet(muxer, packet, is_video=kind == "video")
+            finally:
+                container.close()
 
-            if muxer["audio_stream"]:
-                audio_packets = list(muxer["audio_stream"].encode(None))
-                for packet in audio_packets:
-                    muxer["container"].mux(packet)
+            if not muxer["video_muxed"] or muxer["packet_start"] is None:
+                muxer["discontinuity"] = True
+                return
 
-            # Close container
-            muxer["container"].close()
-
-            # Debug segment stats to trace freezes
-            LOGGER.debug(
-                "[HLS] Closed segment {} with {} video frames".format(
-                    muxer["segment_index"] - 1,
-                    muxer["frame_count"],
-                )
-            )
-
-            segment_index = muxer["segment_index"] - 1
-            segment_filename = f"segment{segment_index}.ts"
-            segment_path = f"{muxer['temp_dir']}/{segment_filename}"
-            # Compute actual segment duration from wall-clock time
-            actual_duration = (
-                time.time() - muxer["segment_start_time"] if muxer["segment_start_time"] else self.hls_segment_duration
-            )
-            if os.path.exists(segment_path):
-                with open(segment_path, "rb") as f:
-                    segment_data = f.read()
-                    if len(segment_data) > 0:
-                        self.hls_segments[device_id][segment_filename] = segment_data
-                        muxer["segments"].append(segment_filename)
-                        muxer["segment_durations"][segment_filename] = actual_duration
-
-            # Update playlist
-            self._update_hls_playlist(device_id)
-
-            # Reset for next segment
-            muxer["container"] = None
-            muxer["video_stream"] = None
-            muxer["audio_stream"] = None
-            muxer["segment_start_time"] = None
-
-        except (OSError, RuntimeError, ValueError) as e:
-            LOGGER.error("Error closing HLS segment: {}".format(e))
-
-    def _update_hls_playlist(self, device_id):
-        """Update HLS playlist for a device"""
-        muxer = self.hls_muxers.get(device_id)
-        if not muxer:
-            return
-
-        # Keep only last 8 segments in memory (short window to reduce latency)
-        max_segments = 8
-        segments = muxer.get("segments", [])
-        segment_durations = muxer.get("segment_durations", {})
-        if len(segments) > max_segments:
-            drop_count = len(segments) - max_segments
-            for _ in range(drop_count):
-                old_segment = segments.pop(0)
-                old_segment_path = f"{muxer['temp_dir']}/{old_segment}"
-                if old_segment in self.hls_segments[device_id]:
-                    del self.hls_segments[device_id][old_segment]
-                segment_durations.pop(old_segment, None)
-                if os.path.exists(old_segment_path):
-                    try:
-                        os.remove(old_segment_path)
-                    except OSError as e:
-                        LOGGER.debug("Unable to remove old segment {}: {}".format(old_segment_path, e))
-
-        segment_index = muxer["segment_index"]
-        start_index = max(0, segment_index - len(segments))
-
-        # Compute accurate target duration (must be >= every EXTINF, rounded up)
-        max_duration = self.hls_segment_duration
-        for segment_filename in segments:
-            dur = segment_durations.get(segment_filename, self.hls_segment_duration)
-            max_duration = max(max_duration, dur)
-        target_duration = max(1, int(math.ceil(max_duration)))
-
-        # Build playlist for live sliding-window streaming (no PLAYLIST-TYPE tag)
-        playlist = "#EXTM3U\n"
-        playlist += "#EXT-X-VERSION:3\n"
-        playlist += "#EXT-X-INDEPENDENT-SEGMENTS\n"
-        playlist += f"#EXT-X-TARGETDURATION:{target_duration}\n"
-        playlist += f"#EXT-X-MEDIA-SEQUENCE:{start_index}\n"
-
-        segment_count = 0
-        for segment_filename in segments:
-            if segment_filename in self.hls_segments[device_id]:
-                dur = segment_durations.get(segment_filename, self.hls_segment_duration)
-                playlist += f"#EXTINF:{dur:.3f},\n"
-                playlist += f"{segment_filename}\n"
-                segment_count += 1
-
-        self.hls_segments[device_id]["playlist"] = playlist.encode("utf-8")
-        LOGGER.debug("Updated playlist for {} with {} segments".format(device_id, segment_count))
-
-        muxer["segments"] = segments
+            duration = float(muxer["packet_end"] - muxer["packet_start"])
+            serialized_duration = float(f"{duration:.3f}")
+            if not 0 < serialized_duration < HLS_TARGET_DURATION + 0.5:
+                LOGGER.warning(f"Rejecting HLS segment with duration {duration:.3f}s for {device_id}")
+                muxer["discontinuity"] = True
+                return
+            data = path.read_bytes()
+            if not data:
+                muxer["discontinuity"] = True
+                return
+            self.hls_cache.publish(device_id, path.name, data, duration, tuple(tracks), muxer["discontinuity"])
+            muxer["discontinuity"] = False
+            muxer["last_publication"] = _hls_time()
+            self._notify_video_received(device_id)
+        finally:
+            muxer["container"] = muxer["video_stream"] = muxer["audio_stream"] = None
+            muxer["segment_start_time"] = muxer["current_segment_path"] = None
+            path.unlink(missing_ok=True)

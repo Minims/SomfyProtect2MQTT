@@ -679,18 +679,6 @@ def update_devices_status(
             for device in my_devices:
                 try:
                     device_type = device.device_definition.get("type", "")
-                    if "camera" in device_type or "allinone" in device_type or "videophone" in device_type:
-                        video_backend = device.video_backend
-                        mqtt_publish(
-                            mqtt_client=mqtt_client,
-                            topic=(
-                                f"{mqtt_config.get('topic_prefix', 'somfyProtect2mqtt')}/"
-                                f"{site_id}/{device.id}/video_backend"
-                            ),
-                            payload={"video_backend": video_backend},
-                            retain=True,
-                        )
-
                     if "videophone" in device_type:
                         try:
                             events = api.get_device_events(site_id=site_id, device_id=device.id)
