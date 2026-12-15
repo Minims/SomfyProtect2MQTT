@@ -251,6 +251,8 @@ Use `stream_start` to request video and `stream_stop` to stop it. STOP also
 cancels retries and prevents a late session announcement from restarting the
 stream. A new START requests video again. The bridge matches each offer to
 the current request for that camera. Sessions from the Somfy app are ignored.
+ICE candidates arriving after the session announcement and before its offer are
+held until the offer can be processed.
 
 The bridge can rebuild its WebSocket after two ICE sessions with successful
 STUN discovery but no incoming checks or responses within 120 seconds on that

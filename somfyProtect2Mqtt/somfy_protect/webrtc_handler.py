@@ -521,6 +521,10 @@ class WebRTCHandler:
                 )
             )
 
+    def prepare_session(self, session_id: str) -> None:
+        """Allow candidates for an announced session while its offer is pending."""
+        self._pending_candidates.setdefault(session_id, [])
+
     async def handle_offer(self, message: dict, is_current=None) -> None:
         """Negotiate offers in arrival order for each camera.
 
@@ -536,7 +540,7 @@ class WebRTCHandler:
         if session_id in self._offer_tasks:
             return
         self._offer_tasks[session_id] = asyncio.current_task()
-        self._pending_candidates[session_id] = []
+        self._pending_candidates.setdefault(session_id, [])
         lock = self._offer_locks.setdefault(device_id, asyncio.Lock())
         try:
             async with lock:
@@ -951,12 +955,17 @@ class WebRTCHandler:
             LOGGER.warning("Missing session_id or candidate data")
             return
 
-        if session_id in self._pending_candidates:
-            self._pending_candidates[session_id].append(candidate_data)
-            return
         pc = self.peer_connections.get(session_id)
+        if session_id in self._pending_candidates:
+            pending = self._pending_candidates[session_id]
+            # shortcut: cap queued candidates per session, revisit if real cameras exceed it.
+            if len(pending) < 128:
+                pending.append(candidate_data)
+            else:
+                LOGGER.warning("Too many pending ICE candidates for session {}".format(session_id))
+            return
         if not pc:
-            LOGGER.warning("No peer connection found for session {}".format(session_id))
+            LOGGER.debug("Ignoring ICE candidate for closed or unknown session")
             return
 
         try:
@@ -1166,6 +1175,7 @@ class WebRTCHandler:
         # Clear TURN configs
         if hasattr(self, "turn_configs"):
             self.turn_configs.clear()
+        self._pending_candidates.clear()
 
         for device_id in list(self.hls_muxers):
             await self._reset_hls_muxer(device_id)
