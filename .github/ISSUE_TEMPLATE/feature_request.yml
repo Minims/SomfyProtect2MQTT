@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest an improvement to SomfyProtect2MQTT.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search existing issues](https://github.com/Minims/SomfyProtect2MQTT/issues?q=is%3Aissue) before opening a new request.
+        Describe how you would use the feature. You do not need to propose a technical implementation.
+
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do?
+      description: Explain your use case and what is missing today.
+      placeholder: I would like to see which user disarmed the alarm in Home Assistant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: feature
+    attributes:
+      label: Suggested feature
+      description: Describe the behavior you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context (optional)
+      description: Include relevant Somfy device models, workarounds, examples or screenshots. Remove personal information and credentials.
