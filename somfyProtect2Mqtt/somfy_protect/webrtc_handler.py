@@ -111,7 +111,7 @@ if getattr(aioice.ice.get_host_addresses, "__name__", "") != "_filtered_get_host
 HLS_VIDEO_TIMEOUT = 15
 HLS_TARGET_DURATION = 2
 HLS_WINDOW_SIZE = 8
-AUDIO_PAUSE_SECONDS = 0.5
+HLS_AUDIO_DRIFT_SECONDS = 0.2
 _hls_time = time.monotonic
 
 
@@ -1332,19 +1332,12 @@ class WebRTCHandler:
         LOGGER.info("[AUDIO] Audio track started for device {}".format(device_id))
         try:
             first_frame = True
-            last_received = None
             error_count = 0
 
             while True:
                 try:
                     frame = await asyncio.wait_for(track.recv(), timeout=2.0)
                     received = time.monotonic()
-                    resumed_at = (
-                        received
-                        if last_received is not None and received - last_received >= AUDIO_PAUSE_SECONDS
-                        else None
-                    )
-                    last_received = received
                     error_count = 0  # Reset error counter on success
 
                     if first_frame:
@@ -1363,7 +1356,7 @@ class WebRTCHandler:
                         if muxer.get("audio_info") is None:
                             muxer["audio_info"] = (len(frame.layout.channels), frame.sample_rate)
                         try:
-                            muxer["audio_queue"].put_nowait((frame, resumed_at))
+                            muxer["audio_queue"].put_nowait((frame, received))
                             muxer["audio_ready"] = True
                         except asyncio.QueueFull:
                             pass  # Drop frame silently if queue is full
@@ -1514,17 +1507,21 @@ class WebRTCHandler:
                         LOGGER.warning("Error encoding video: {}".format(e))
 
                 # Audio arrives more often than video, so drain every queued frame.
-                for audio_frame, resumed_at in audio_frames:
+                for audio_frame, received_at in audio_frames:
                     if muxer.get("audio_failed"):
                         continue
 
                     if muxer["audio_stream"]:
                         try:
-                            if resumed_at is not None and muxer["video_first_time"] is not None:
-                                # Keep the sample clock through jitter, but skip time lost in an input pause.
-                                elapsed = resumed_at - muxer["video_first_time"]
-                                resumed_pts = int(elapsed * audio_frame.sample_rate)
-                                muxer["audio_pts"] = max(muxer["audio_pts"], resumed_pts)
+                            if muxer["video_first_time"] is not None:
+                                # Keep the sample clock through jitter, but bound drift without rewinding PTS.
+                                elapsed = received_at - muxer["video_first_time"]
+                                expected_pts = int(elapsed * audio_frame.sample_rate)
+                                tolerance = int(HLS_AUDIO_DRIFT_SECONDS * audio_frame.sample_rate)
+                                if muxer["audio_pts"] < expected_pts - tolerance:
+                                    muxer["audio_pts"] = expected_pts
+                                elif muxer["audio_pts"] > expected_pts + tolerance:
+                                    continue
                             audio_frame.time_base = Fraction(1, audio_frame.sample_rate)
                             audio_frame.pts = muxer["audio_pts"]
                             muxer["audio_pts"] = audio_frame.pts + (audio_frame.samples or 0)
