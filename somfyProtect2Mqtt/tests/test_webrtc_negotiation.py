@@ -116,6 +116,10 @@ def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio, capl
                     candidate.sdpMLineIndex = values["sdpMLineIndex"]
                     await camera.addIceCandidate(candidate)
             await asyncio.wait_for(asyncio.gather(frame.wait(), pli.wait()), timeout=6)
+            async with asyncio.timeout(4):
+                while "ICE session=local route=direct" not in caplog.text:
+                    await asyncio.sleep(0.05)
+            assert "responses_received=" in caplog.text and "consent_sent=" in caplog.text
             # A valid SRTP packet with an unnegotiated PT is silently dropped by aiortc.
             unknown = RtpPacket(payload_type=120, ssrc=12345, payload=b"private-payload").serialize()
             await sender.transport._send_rtp(unknown)

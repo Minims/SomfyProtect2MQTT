@@ -138,6 +138,7 @@ class _LivePlaylist:
     tracks: tuple[str, ...] = ()
     body: bytes = b""
     expires: float = 0
+    stopped: bool = False
 
     def retire_first(self, now: float) -> None:
         """Advance the media sequence and retain the oldest segment for existing readers."""
@@ -162,7 +163,7 @@ class _LivePlaylist:
                 del self.retired[name]
 
 
-class _HLSCache:
+class HLSCache:
     """Own published media and the HTTP listener across WebRTC reconnections."""
 
     def __init__(self):
@@ -174,7 +175,7 @@ class _HLSCache:
     def register(self, device_id: str) -> None:
         """Let readers distinguish a starting camera from an unknown one."""
         with self._lock:
-            self._playlists.setdefault(device_id, _LivePlaylist())
+            self._playlists.setdefault(device_id, _LivePlaylist()).stopped = False
 
     def withdraw(self, device_id: str) -> None:
         """Stop serving the manifest while honoring previously advertised segment URLs."""
@@ -184,12 +185,16 @@ class _HLSCache:
             if playlist is not None:
                 playlist.expire(now)
                 playlist.withdraw(now)
+                playlist.stopped = True
 
     def publish(self, device_id, name, data, duration, tracks, discontinuity):
         """Publish a completed segment and its updated manifest atomically."""
         now = _hls_time()
         with self._lock:
             playlist = self._playlists[device_id]
+            # STOP can precede cancellation of the muxer on the event loop.
+            if playlist.stopped:
+                return
             playlist.expire(now)
             discontinuity = bool(playlist.tracks) and (
                 discontinuity or playlist.tracks != tracks or not playlist.window
@@ -472,7 +477,8 @@ class WebRTCHandler:
 
         # HLS HTTP server for go2rtc
         self.hls_muxers = {}  # Store HLS muxers per device_id
-        self.hls_cache = hls_cache if hls_cache is not None else _HLSCache()
+        self._owns_hls_cache = hls_cache is None
+        self.hls_cache = hls_cache if hls_cache is not None else HLSCache()
         self.device_segment_indices = self.hls_cache.indices
         self.hls_host = hls_host
         self.hls_port = hls_port
@@ -864,6 +870,7 @@ class WebRTCHandler:
                     return
                 if pc.iceConnectionState in ["connected", "completed"]:
                     LOGGER.info("ICE connection successful!")
+                    await self._monitor_ice(pc, session_id, device_id)
                     return
             if pc.iceConnectionState in ["new", "checking"]:
                 LOGGER.warning(
@@ -874,6 +881,35 @@ class WebRTCHandler:
         task = asyncio.create_task(check_ice_connection_state())
         self.active_tasks.add(task)
         task.add_done_callback(self.active_tasks.discard)
+
+    async def _monitor_ice(self, pc, session_id, device_id):
+        """Sample the selected pair before ICE teardown removes its statistics."""
+        while self.peer_connections.get(session_id) is pc and LOGGER.isEnabledFor(logging.DEBUG):
+            try:
+                report = await asyncio.wait_for(pc.getStats(), timeout=1)
+                if self.peer_connections.get(session_id) is not pc:
+                    return
+                self._log_ice_route(session_id, report, device_id)
+            except (TimeoutError, OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError) as e:
+                LOGGER.debug(f"ICE statistics unavailable: {type(e).__name__}")
+            await asyncio.sleep(2)
+
+    def _log_ice_route(self, session_id, report, device_id):
+        last_frame = self.hls_muxers.get(device_id, {}).get("video_last_frame")
+        age = f"{_hls_time() - last_frame:.1f}s" if last_frame is not None else "unknown"
+        for transport in report.values():
+            if transport.type != "transport" or not transport.selectedCandidatePairId:
+                continue
+            pair = report[transport.selectedCandidatePairId]
+            local = report[pair.localCandidateId].candidateType
+            remote = report[pair.remoteCandidateId].candidateType
+            route = "relay" if "relay" in (local, remote) else "direct"
+            LOGGER.debug(
+                f"ICE session={session_id} route={route} local={local} remote={remote} "
+                f"STUN requests_sent={pair.requestsSent} requests_received={pair.requestsReceived} "
+                f"responses_received={pair.responsesReceived} consent_sent={pair.consentRequestsSent} "
+                f"last_video_age={age}"
+            )
 
     async def _wait_for_ice_gathering(self, pc, max_wait=2):
         """Wait for ICE gathering to complete"""
@@ -1230,8 +1266,9 @@ class WebRTCHandler:
             )
 
     async def _reset_hls_muxer(self, device_id: str) -> None:
-        """Withdraw the manifest and release device tasks and temporary files."""
-        self.hls_cache.withdraw(device_id)
+        """Release the muxer while shared playlists survive automatic reconnects."""
+        if self._owns_hls_cache:
+            self.hls_cache.withdraw(device_id)
         muxer = self.hls_muxers.pop(device_id, None)
         if muxer is None:
             return

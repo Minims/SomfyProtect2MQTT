@@ -263,6 +263,8 @@ def _handle_action(text_payload, context: MqttContext) -> bool:
                 return True
             if text_payload == "stream_start" and ws_client and device.video_backend in ("webrtc", None):
                 request_id = ws_client.start_webrtc_stream(site_id, device_id, use_rest=True)
+                if request_id is None:
+                    return True
         try:
             action_device = context.api.action_device(
                 site_id=site_id,

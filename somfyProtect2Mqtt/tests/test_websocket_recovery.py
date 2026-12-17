@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from business.mqtt import MqttContext, _handle_action
 from somfy_protect.websocket import SomfyProtectWebsocket
 from somfy_protect.websocket.state import WebsocketState
 
@@ -285,3 +286,28 @@ def test_rest_start_lost_with_socket_still_makes_a_later_null_ambiguous():
     state.start_webrtc_stream(*CAMERA, "B", use_rest=True)
     assert old._submit_webrtc.call_args.args[-1] is True
     assert new._submit_webrtc.call_args.args[-1] is False
+
+
+def test_mqtt_start_preserves_fresh_stream_but_restarts_stale_video(monkeypatch):
+    """Ignore duplicate MQTT requests only while the camera delivers video."""
+    now = 100
+    monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", lambda: now)
+    monkeypatch.setattr("business.mqtt.threading.Timer", Mock())
+    state = WebsocketState(SimpleNamespace())
+    ws = Mock()
+    state.attach(ws)
+    api = Mock()
+    api.get_device.return_value = SimpleNamespace(video_backend="webrtc")
+    context = MqttContext(api, SimpleNamespace(websocket_state=state), {}, ["root", *CAMERA, "command"])
+    assert _handle_action("stream_start", context)
+    first = state.intents[CAMERA]
+    state.record_video(ws, CAMERA)
+    now += 14
+    assert _handle_action("stream_start", context)
+    assert state.intents[CAMERA] == first
+    ws._submit_webrtc.assert_called_once()
+    api.action_device.assert_called_once()
+    now += 1
+    assert _handle_action("stream_start", context)
+    assert state.intents[CAMERA] != first
+    assert api.action_device.call_count == ws._submit_webrtc.call_count == 2

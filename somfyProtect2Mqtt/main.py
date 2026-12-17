@@ -21,7 +21,7 @@ from somfy_protect.websocket.state import WebsocketState
 from somfy_protect_2_mqtt import SomfyProtect2Mqtt
 from utils import read_config_file, setup_logger
 
-VERSION = "2026.12.4"
+VERSION = "2026.12.5a"
 LOGGER = logging.getLogger(__name__)
 
 # Global flag for shutdown
@@ -190,7 +190,6 @@ if __name__ == "__main__":
         if p2 and p2.is_alive():
             p2.join(timeout=10)
 
-        if websocket_state.hls_cache is not None:
-            websocket_state.hls_cache.close()
+        websocket_state.hls_cache.close()
         MQTT_CLIENT.shutdown()
         LOGGER.info("Application stopped")

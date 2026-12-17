@@ -6,7 +6,7 @@ import time
 import uuid
 from collections import deque
 
-from somfy_protect.webrtc_handler import HLS_VIDEO_TIMEOUT
+from somfy_protect.webrtc_handler import HLS_VIDEO_TIMEOUT, HLSCache
 
 LOGGER = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ class WebsocketState:
         self.attempts: dict[Camera, int] = {}
         self.suspended: set[Camera] = set()
         self.ambiguous_rest: set[Camera] = set()
-        self.hls_cache = None
+        self.hls_cache = HLSCache()
         self.rejected_access_token: str | None = None
         self.stopping = False
         self._ice_failures: dict[tuple[Camera, str], float] = {}
@@ -60,10 +60,19 @@ class WebsocketState:
 
     def start_webrtc_stream(
         self, site_id: str, device_id: str, session_id: str | None = None, *, use_rest: bool = False
-    ) -> str:
-        """Record a START before dispatching it to the connection."""
+    ) -> str | None:
+        """Record START or return None to skip a redundant REST action."""
         camera = (site_id, device_id)
         with self.lock:
+            last_video = self._fresh_video.get(camera)
+            if (
+                use_rest
+                and session_id is None
+                and last_video is not None
+                and time.monotonic() - last_video < HLS_VIDEO_TIMEOUT
+            ):
+                LOGGER.debug(f"Ignoring stream_start for active WebRTC camera {device_id}")
+                return None
             request_id = session_id or uuid.uuid4().hex.upper()
             self.intents[camera] = request_id
             self._clear_camera_recovery(camera)
@@ -85,8 +94,7 @@ class WebsocketState:
             self._clear_camera_recovery(camera)
             if self.instance is not None:
                 self.instance._submit_webrtc(self.instance._stop_webrtc_stream, site_id, device_id)
-            elif self.hls_cache is not None:
-                self.hls_cache.withdraw(device_id)
+            self.hls_cache.withdraw(device_id)
 
     def cancel_webrtc_request(self, site_id: str, device_id: str, request_id: str) -> None:
         """Remove a failed request if it is still the requested generation."""
@@ -96,6 +104,7 @@ class WebsocketState:
                 return
             self.intents.pop(camera)
             self._clear_camera_recovery(camera)
+            self.hls_cache.withdraw(device_id)
             if self.instance is not None:
                 self.instance._submit_webrtc(self.instance._cancel_webrtc_request, site_id, device_id, request_id)
 

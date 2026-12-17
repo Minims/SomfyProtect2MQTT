@@ -263,8 +263,11 @@ minutes apart.
 
 In go2rtc mode the bridge serves HLS on port `8090`. A playlist request returns
 HTTP 503 while waiting for playable video, after STOP, or when the playlist is
-over 15 seconds old. During a session change, segments from the preceding
-playlist remain available briefly so a reader can finish downloading them.
+15 seconds old. During automatic reconnection the bridge keeps the last eight
+segments in the playlist until that deadline. The first new segment starts
+with an HLS discontinuity. Playback can pause while the camera reconnects.
+STOP withdraws the playlist immediately. Previously advertised segment URLs
+remain available briefly for readers already downloading them.
 If audio drifts more than 200 ms from the video clock, the bridge advances
 late audio timestamps or drops excess audio frames to keep HLS segments playable.
 
@@ -306,12 +309,18 @@ totals for parsed, routed and rejected packets by PT. The same line counts SRTP
 decryption failures and RTP parsing errors separately. Compare `Inbound video`
 with the latest RTCP `Sender report video` if available. A missing report leaves
 the camera's transmitted count unknown. Individual RTP packet traces are omitted.
+While connected, debug logs sample the selected ICE route (direct or relay),
+STUN counters and age of the last decoded HLS video frame every two seconds.
+Compare these with WebRTC keep-alive replies and remote hang-ups.
 If a Somfy Outdoor Camera plays in HD but stalls in FHD, select HD in
 the Somfy Protect app as a workaround.
 
 If a session ends or the video stalls, the bridge retries after 1, 2 and 5
 seconds. A session that delivers playable video and lasts at least 45 seconds
 resets the retry budget. After exhaustion, send a new `stream_start`.
+Repeated MQTT `stream_start` commands are ignored while the WebRTC stream
+has delivered video within the last 15 seconds. To force a restart, send
+`stream_stop` followed by `stream_start`.
 
 Following a WebSocket reconnect, the bridge waits for Somfy's READY event
 before restarting requested streams. Two sessions within two minutes with
