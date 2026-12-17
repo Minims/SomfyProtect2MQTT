@@ -60,7 +60,7 @@ simple-http-server==0.22.3
     # via somfyprotect2mqtt
 typing-extensions==4.16.0
     # via pyee
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   requests
     #   somfyprotect2mqtt
