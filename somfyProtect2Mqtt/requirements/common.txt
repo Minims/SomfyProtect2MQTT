@@ -48,7 +48,7 @@ python-ffmpeg-video-streaming==0.1.17
     # via somfyprotect2mqtt
 pytz==2026.6
     # via somfyprotect2mqtt
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via somfyprotect2mqtt
 requests==2.34.2
     # via requests-oauthlib
