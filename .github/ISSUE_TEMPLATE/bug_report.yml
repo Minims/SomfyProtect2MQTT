@@ -1,0 +1,80 @@
+name: Bug report
+description: Report a problem with SomfyProtect2MQTT.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search existing issues](https://github.com/Minims/SomfyProtect2MQTT/issues?q=is%3Aissue) before opening a new one.
+        **Issues are public.** Never upload `token.json` or your full configuration.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe the problem, what you expected and how to reproduce it, if known. Does it work in the Somfy Protect app?
+      placeholder: The app shows the alarm as disarmed, but Home Assistant still shows it as armed after five minutes.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: installation
+    attributes:
+      label: Installation
+      options:
+        - Home Assistant add-on (stable)
+        - Home Assistant add-on (dev)
+        - Home Assistant add-on (second Somfy account)
+        - Docker
+        - Manual Python installation
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SomfyProtect2MQTT version
+      description: Copy the version from the `Starting SomfyProtect2Mqtt` log line or provide the commit SHA.
+      placeholder: "2026.12.4"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: affected-area
+    attributes:
+      label: Affected feature (optional)
+      multiple: true
+      options:
+        - Alarm commands or state
+        - Sensors or device discovery
+        - Live video or audio
+        - Snapshots
+        - Login or authentication
+        - MQTT connection
+        - Installation or startup
+        - Other / not sure
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Additional details (optional)
+      description: Fill in only what is relevant and known.
+      placeholder: |
+        - Somfy device model / firmware:
+        - Host hardware / OS / Home Assistant or Python version:
+        - Last working version / recent changes:
+        - For video: backend (webrtc / evostream), mode (mqtt / go2rtc), resolution and player:
+        - Relevant MQTT settings, redacted payloads or network details:
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs (optional)
+      description: |
+        If possible, set `debug: true`, restart SomfyProtect2MQTT, reproduce once and paste the relevant lines with timestamps.
+        For video, include one attempt from `stream_start` through the failure or stop.
+        Paste text instead of screenshots.
+        Remove passwords, alarm codes, tokens, TURN credentials, emails, public IPs, site names and device IDs.
+        Use consistent replacements such as `CAMERA_1` and `SITE_1` so events can still be matched.
+      render: text
