@@ -265,6 +265,8 @@ In go2rtc mode the bridge serves HLS on port `8090`. A playlist request returns
 HTTP 503 while waiting for playable video, after STOP, or when the playlist is
 over 15 seconds old. During a session change, segments from the preceding
 playlist remain available briefly so a reader can finish downloading them.
+If audio drifts more than 200 ms from the video clock, the bridge advances
+late audio timestamps or drops excess audio frames to keep HLS segments playable.
 
 Where that server listens is configurable, and defaults to every interface:
 

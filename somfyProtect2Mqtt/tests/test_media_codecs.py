@@ -347,33 +347,36 @@ def test_hls_video_failure_is_reported_once_while_audio_and_loop_progress(monkey
     asyncio.run(scenario())
 
 
-def test_hls_audio_pts_rejoins_video_after_a_source_pause():
+@pytest.mark.parametrize("source", ["pause", "loss", "fast"])
+def test_hls_audio_stays_in_sync_when_source_timing_changes(source):
     async def scenario():
         handler = WebRTCHandler(None, {}, lambda message: None, "go2rtc")
         video, audio = VideoStreamTrack(), SilenceAudioTrack()
         receive_audio = audio.recv
-        paused = asyncio.Event()
         frames = 0
 
-        async def pause_audio():
+        async def receive_with_drift():
             nonlocal frames
             frames += 1
-            if frames == 45:
+            if source == "pause" and frames == 45:
                 await asyncio.sleep(1.75)
-                paused.set()
+            elif source == "loss":
+                await receive_audio()  # Lose every other frame without a long pause (#317).
             return await receive_audio()
 
-        audio.recv = pause_audio
+        if source == "fast":
+            audio.samples_per_frame *= 2
+        audio.recv = receive_with_drift
         handler._init_hls_muxer("camera")
-        for reader, source in ((handler._read_video_frames, video), (handler._read_audio_frames, audio)):
-            task = asyncio.create_task(reader("camera", source))
+        for reader, track in ((handler._read_video_frames, video), (handler._read_audio_frames, audio)):
+            task = asyncio.create_task(reader("camera", track))
             handler.hls_muxers["camera"]["tasks"].add(task)
         cache = handler.hls_cache
         try:
             async with asyncio.timeout(6):
-                await paused.wait()
                 while not (payload := cache.snapshot("camera", "segment3.ts")):
                     await asyncio.sleep(0.02)
+            assert all(cache.snapshot("camera", f"segment{i}.ts") for i in range(3))
 
             def endpoint(kind):
                 with av.open(BytesIO(payload)) as container:
