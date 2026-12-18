@@ -1,9 +1,12 @@
 """Logging filters: limit repeated H264 startup warnings and redact credentials."""
 
+import asyncio
 import logging
 import re
 import threading
 import time
+
+from aioice import stun
 
 SECRET_PATTERNS = (
     # access_token=/refresh_token= in URLs and bodies, and 'access_token': '...' in dict/JSON dumps
@@ -26,10 +29,44 @@ def redact_secrets(text: str) -> str:
     return text
 
 
+def _stun_summary(record: logging.LogRecord) -> str:
+    """Correlate aioice Binding checks without logging addresses or credentials."""
+    connection, protocol, _, message = record.args
+    incoming = "<" in record.msg
+    direction = "received" if incoming else "sent"
+    tx = message.transaction_id
+    summary = f"STUN protocol={protocol.id} {direction} {message.message_class.name} tx={tx.hex()[:8]}"
+    if not incoming and message.message_class == stun.Class.REQUEST:
+        task = getattr(connection, "_query_consent_task", None)
+        if task is not None and task is asyncio.current_task():
+            summary += " phase=consent"
+        elif "USERNAME" in message.attributes:
+            summary += " phase=connectivity"
+        else:
+            summary += " phase=discovery"
+    if incoming and message.message_class in (stun.Class.RESPONSE, stun.Class.ERROR):
+        summary += f" pending={tx in protocol.transactions}"
+        if message.error_code is not None:
+            summary += f" error={message.error_code}"
+        if connection.remote_password:
+            integrity = "missing"
+            if "MESSAGE-INTEGRITY" in message.attributes:
+                integrity = (
+                    "valid" if message.check_message_integrity(connection.remote_password.encode()) else "invalid"
+                )
+            summary += f" integrity={integrity}"
+    return summary
+
+
 class SecretRedactionFilter(logging.Filter):
     """Mask OAuth tokens in every record, including urllib3 retry warnings and exception text."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if record.name == "aioice.ice" and isinstance(record.args, tuple) and len(record.args) == 4:
+            message = record.args[-1]
+            if isinstance(message, stun.Message) and message.message_method == stun.Method.BINDING:
+                record.msg = _stun_summary(record)
+                record.args = ()
         message = record.getMessage()
         redacted = redact_secrets(message)
         if redacted != message:

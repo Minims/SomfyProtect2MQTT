@@ -199,6 +199,7 @@ def _publish_snapshot_command_topics(mqtt_config: dict, site_id: str, device_id:
 def _publish_stream_command_topics(mqtt_client: MQTTClient, mqtt_config: dict, site_id: str, device_id: str) -> None:
     topic_prefix = mqtt_config.get("topic_prefix", "somfyProtect2mqtt")
     stream_topic = f"{topic_prefix}/{site_id}/{device_id}/stream"
+    mqtt_client.publish_stream_state(site_id, device_id)
     mqtt_client.client.subscribe(stream_topic)
     register_subscribe_topic(stream_topic)
 

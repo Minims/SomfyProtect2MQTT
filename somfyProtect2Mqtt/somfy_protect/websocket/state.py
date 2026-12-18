@@ -95,6 +95,7 @@ class WebsocketState:
             if self.instance is not None:
                 self.instance._submit_webrtc(self.instance._stop_webrtc_stream, site_id, device_id)
             self.hls_cache.withdraw(device_id)
+            self.mqtt_client.publish_stream_state(*camera, False)
 
     def cancel_webrtc_request(self, site_id: str, device_id: str, request_id: str) -> None:
         """Remove a failed request if it is still the requested generation."""
@@ -105,6 +106,7 @@ class WebsocketState:
             self.intents.pop(camera)
             self._clear_camera_recovery(camera)
             self.hls_cache.withdraw(device_id)
+            self.mqtt_client.publish_stream_state(*camera, False)
             if self.instance is not None:
                 self.instance._submit_webrtc(self.instance._cancel_webrtc_request, site_id, device_id, request_id)
 
@@ -117,7 +119,9 @@ class WebsocketState:
     def record_video(self, instance, camera: Camera) -> None:
         """Record the time of playable video published by the current connection."""
         with self.lock:
-            if self.instance is instance and camera in self.intents:
+            if self.instance is instance and camera in self.intents and camera not in self.suspended:
+                if camera not in self._fresh_video:
+                    self.mqtt_client.publish_stream_state(*camera, True)
                 self._fresh_video[camera] = time.monotonic()
 
     def clear_video(self, instance, camera: Camera) -> None:
@@ -153,6 +157,7 @@ class WebsocketState:
             if not recover:
                 return False
             self.suspended.add(camera)
+            self.mqtt_client.publish_stream_state(*camera, False)
             self._pending_recovery[camera] = now + ICE_FAILURE_WINDOW
             return True
 

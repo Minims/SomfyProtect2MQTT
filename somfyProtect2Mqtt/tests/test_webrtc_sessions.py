@@ -1,13 +1,13 @@
 """ICE parsing and isolation of successive camera sessions."""
 
 import asyncio
-import logging
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aiortc.mediastreams import MediaStreamError
 from somfy_protect.webrtc_handler import WebRTCHandler
 
 with patch.dict(sys.modules, {"cv2": ModuleType("cv2")}):
@@ -239,8 +239,6 @@ def test_pending_offer_handles_session_events(monkeypatch, event):
 
 @pytest.mark.parametrize("video_ready", [False, True])
 def test_audio_timeout_is_reported_only_after_video_starts(video_ready, caplog):
-    from aiortc.mediastreams import MediaStreamError
-
     async def scenario():
         handler = WebRTCHandler(None, {}, lambda message: None, "go2rtc")
         handler._init_hls_muxer("camera")
@@ -434,7 +432,7 @@ def test_signaling_failure_exhausts_retry_budget(monkeypatch, signal):
 def test_announcement_timeout_after_hangup_only_recovers_with_ice_evidence(monkeypatch, ice_reason):
     async def scenario():
         client = _websocket_for_reconnect_tests()
-        state = WebsocketState(SimpleNamespace())
+        state = WebsocketState(Mock())
         intent = state.start_webrtc_stream(*CAMERA)
         state.attach(client)
         client.ws_state = state
@@ -525,6 +523,52 @@ def test_only_stable_sessions_with_video_reset_retry_budget(monkeypatch, lifetim
         assert client._webrtc_reconnect_attempts[CAMERA] == expected_attempts
         assert "s" not in client._webrtc_video_sessions
         await client._cleanup_webrtc_resources()
+
+    asyncio.run(scenario())
+
+
+def test_repeated_33_second_streams_do_not_exhaust_retries(monkeypatch):
+    """Keep recovering while each session delivers sustained playable video."""
+
+    async def scenario():
+        client = _websocket_for_reconnect_tests()
+        monkeypatch.setattr("somfy_protect.websocket.asyncio.sleep", AsyncMock())
+        now = 1000
+        monkeypatch.setattr("somfy_protect.websocket.time.monotonic", lambda: now)
+        client._start_webrtc_stream(*CAMERA, "ours")
+        try:
+            for index in range(5):
+                session = str(index)
+                request = client._requested_webrtc_sessions[CAMERA][0]
+                client._video_webrtc_session(_announcement(session, request))
+                for _ in range(30):
+                    now += 1
+                    client._mark_webrtc_video_received(session)
+                now += 3
+                client._on_session_failed(session, "video_receive_failed")
+                await asyncio.gather(*client._webrtc_reconnect_tasks.values())
+                assert CAMERA in client._requested_webrtc_sessions
+        finally:
+            await client._cleanup_webrtc_resources()
+
+    asyncio.run(scenario())
+
+
+def test_video_overload_keeps_latest_decoded_frames():
+    """A slow encoder must not leave the live view stuck on old frames."""
+
+    async def scenario():
+        handler = WebRTCHandler(None, {}, lambda _: None, "go2rtc")
+        handler._init_hls_muxer("camera")
+        try:
+            muxer = handler.hls_muxers["camera"]
+            queue = muxer["video_queue"] = asyncio.Queue(maxsize=2)
+            frames = [SimpleNamespace(width=320, height=240, pts=i) for i in range(4)]
+            track = SimpleNamespace(recv=AsyncMock(side_effect=[*frames, MediaStreamError()]))
+            await handler._read_video_frames("camera", track)
+            assert [queue.get_nowait()[0].pts for _ in range(2)] == [2, 3]
+        finally:
+            await handler.cleanup()
 
     asyncio.run(scenario())
 

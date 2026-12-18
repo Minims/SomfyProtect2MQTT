@@ -23,7 +23,7 @@ from mqtt import MQTTClient
 from oauthlib.oauth2 import MissingTokenError
 from somfy_protect.api import SomfyProtectApi
 from somfy_protect.sso import SomfyProtectSso, read_token_from_file
-from somfy_protect.webrtc_handler import DEFAULT_HLS_HOST, DEFAULT_HLS_PORT, WebRTCHandler
+from somfy_protect.webrtc_handler import DEFAULT_HLS_HOST, DEFAULT_HLS_PORT, HLS_VIDEO_TIMEOUT, WebRTCHandler
 from somfy_protect.websocket.handlers import alarm as alarm_handlers
 from somfy_protect.websocket.handlers import device as device_handlers
 from somfy_protect.websocket.handlers import video as video_handlers
@@ -87,7 +87,7 @@ class SomfyProtectWebsocket:
         self._webrtc_signaling_timers = {}
         self._webrtc_close_tasks = set()
         self._webrtc_session_started = {}
-        self._webrtc_video_sessions = set()
+        self._webrtc_video_sessions = {}
         self._close_lock = threading.Lock()
         self._closing = False
         self._io_queue = queue.Queue(maxsize=SNAPSHOT_QUEUE_MAXSIZE)
@@ -300,7 +300,11 @@ class SomfyProtectWebsocket:
         """Record that a WebRTC session produced video."""
         context = self._current_webrtc_context(session_id)
         if context:
-            self._webrtc_video_sessions.add(session_id)
+            now = time.monotonic()
+            first_video = self._webrtc_video_sessions.setdefault(session_id, now)
+            # ICE consent may expire before the usual 45-second session threshold.
+            if now - first_video >= HLS_VIDEO_TIMEOUT and self._webrtc_reconnect_attempts.get(context):
+                self._update_webrtc_attempts(context, 0)
             if self.ws_state is not None:
                 self.ws_state.record_video(self, context)
 
@@ -641,8 +645,7 @@ class SomfyProtectWebsocket:
         context = self._current_webrtc_context(session_id)
         self._owned_webrtc_sessions.discard(session_id)
         self._webrtc_session_context.pop(session_id, None)
-        had_video = session_id in self._webrtc_video_sessions
-        self._webrtc_video_sessions.discard(session_id)
+        had_video = self._webrtc_video_sessions.pop(session_id, None) is not None
         started = self._webrtc_session_started.pop(session_id, None)
         if context:
             self._webrtc_current_sessions.pop(context, None)
@@ -707,6 +710,7 @@ class SomfyProtectWebsocket:
                 with self.ws_state.lock:
                     if self._webrtc_intent_is_current(context):
                         self.ws_state.suspended.add(context)
+                        self.ws_state.mqtt_client.publish_stream_state(*context, False)
             LOGGER.warning(f"WebRTC retry budget exhausted for {context}")
             return
         task = asyncio.create_task(self._reconnect_webrtc_stream(context, attempt))

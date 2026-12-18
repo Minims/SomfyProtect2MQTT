@@ -1345,17 +1345,19 @@ class WebRTCHandler:
             while True:
                 frame = await track.recv()
                 received_at = datetime.now()
-                try:
-                    muxer = self.hls_muxers.get(device_id)
-                    if muxer:
-                        muxer["video_last_frame"] = _hls_time()
-                        if muxer.get("video_info") is None:
-                            muxer["video_info"] = (frame.width, frame.height)
-                            LOGGER.debug(f"First decoded HLS video frame for {device_id}: {frame.width}x{frame.height}")
-                        muxer["video_queue"].put_nowait((frame, received_at))
-                        muxer["video_ready"] = True
-                except asyncio.QueueFull:
-                    LOGGER.debug("Video queue full for {}, dropping frame".format(device_id))
+                muxer = self.hls_muxers.get(device_id)
+                if muxer is None:
+                    return
+                muxer["video_last_frame"] = _hls_time()
+                if muxer.get("video_info") is None:
+                    muxer["video_info"] = (frame.width, frame.height)
+                    LOGGER.debug(f"First decoded HLS video frame for {device_id}: {frame.width}x{frame.height}")
+                queue = muxer["video_queue"]
+                if queue.full():
+                    queue.get_nowait()
+                    LOGGER.debug(f"Video queue full for {device_id}, dropping oldest frame")
+                queue.put_nowait((frame, received_at))
+                muxer["video_ready"] = True
         except MediaStreamError:
             muxer = self.hls_muxers.get(device_id)
             if muxer:

@@ -7,12 +7,79 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from business import _publish_stream_command_topics
 from business.mqtt import MqttContext, _handle_action
+from homeassistant.ha_discovery import ha_discovery_devices
+from mqtt import MQTTClient
 from somfy_protect.websocket import SomfyProtectWebsocket
+from somfy_protect.websocket.handlers.video import video_stream_ready
 from somfy_protect.websocket.state import WebsocketState
 
 CAMERA = ("site", "camera")
 OTHER_CAMERA = ("site", "other")
+
+
+def test_stream_switch_tracks_playable_video_and_resets_on_restart(monkeypatch):
+    """A retained ON must not survive a fresh process without a producer."""
+    config = {"topic_prefix": "protect"}
+    monkeypatch.setattr("business.mqtt.SUBSCRIBE_TOPICS", set())
+    device = SimpleNamespace(
+        id="camera",
+        mac=None,
+        label="Front",
+        version="1",
+        update_available=False,
+        device_definition={"label": "Indoor Camera"},
+    )
+    switch = ha_discovery_devices("site", device, config, "stream")["config"]
+    assert switch["state_topic"] == "protect/site/camera/stream/state"
+    assert switch["command_topic"] == "protect/site/camera/stream/command"
+    assert not switch.get("optimistic")
+    broker = Mock()
+    monkeypatch.setattr("mqtt.mqtt.Client", lambda **kwargs: broker)
+
+    def startup():
+        mqtt = MQTTClient(config, None)
+        state = WebsocketState(mqtt)
+        mqtt.websocket_state = state
+        _publish_stream_command_topics(mqtt, config, *CAMERA)
+        return state
+
+    state = startup()
+    ws = Mock()
+    state.attach(ws)
+    state.start_webrtc_stream(*CAMERA)
+    state.record_video(ws, CAMERA)
+    state.record_video(ws, CAMERA)
+    _publish_stream_command_topics(state.mqtt_client, config, *CAMERA)
+    state.mqtt_client.on_connect(None, None, None, 0)
+    state.stop_webrtc_stream(*CAMERA)
+    state.record_video(ws, CAMERA)
+    state.start_webrtc_stream(*CAMERA)
+    state.record_video(ws, CAMERA)
+    startup()
+    states = [
+        call.args[1]
+        for call in broker.publish.call_args_list
+        if call.args[0] == switch["state_topic"] and call.kwargs.get("retain")
+    ]
+    assert states == ["OFF", "ON", "ON", "OFF", "ON", "OFF"]
+
+
+def test_evostream_ready_preserves_url_and_sets_switch(monkeypatch):
+    """Keep Evostream URLs transient and retain only the switch state."""
+    broker = Mock()
+    monkeypatch.setattr("mqtt.mqtt.Client", lambda **kwargs: broker)
+    config = {"topic_prefix": "protect"}
+    mqtt = MQTTClient(config, None)
+    client = SimpleNamespace(mqtt_config=config, mqtt_client=mqtt, streaming_config=None)
+    video_stream_ready(client, {"site_id": "site", "device_id": "camera", "stream_url": "rtmps://example.invalid"})
+    WebsocketState(mqtt).stop_webrtc_stream(*CAMERA)
+    assert [(call.args, call.kwargs["retain"]) for call in broker.publish.call_args_list] == [
+        (("protect/site/camera/stream", "rtmps://example.invalid"), False),
+        (("protect/site/camera/stream/state", "ON"), True),
+        (("protect/site/camera/stream/state", "OFF"), True),
+    ]
 
 
 def test_failed_token_load_leaves_no_workers(monkeypatch):
@@ -29,7 +96,7 @@ def test_failed_token_load_leaves_no_workers(monkeypatch):
 def test_ready_replays_only_current_eligible_intents(monkeypatch):
     app = Mock()
     monkeypatch.setattr("somfy_protect.websocket.WebSocketApp", Mock(return_value=app))
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     state.start_webrtc_stream(*CAMERA)
     state.start_webrtc_stream(*OTHER_CAMERA)
     ws = SomfyProtectWebsocket(
@@ -58,7 +125,7 @@ def test_ready_replays_only_current_eligible_intents(monkeypatch):
 def test_duplicate_failure_and_healthy_camera_deferral(monkeypatch):
     now = Mock(return_value=0)
     monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", now)
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     ws = Mock()
     state.attach(ws)
     state.start_webrtc_stream(*CAMERA)
@@ -78,7 +145,7 @@ def test_duplicate_failure_and_healthy_camera_deferral(monkeypatch):
 def test_recovery_reserved_once_and_cooldown_survives_replacement(monkeypatch):
     now = Mock(return_value=0)
     monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", now)
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     original = Mock()
     state.attach(original)
     state.start_webrtc_stream(*CAMERA)
@@ -100,7 +167,7 @@ def test_recovery_reserved_once_and_cooldown_survives_replacement(monkeypatch):
 
 @pytest.mark.parametrize("same_connection", [True, False])
 def test_ice_evidence_survives_stop_and_combines_across_cameras_only_on_same_connection(same_connection):
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     ws = Mock()
     state.attach(ws)
     state.start_webrtc_stream(*CAMERA)
@@ -121,7 +188,7 @@ def test_ice_evidence_survives_stop_and_combines_across_cameras_only_on_same_con
 def test_announcement_timeout_requires_recent_ice_evidence_for_same_camera(monkeypatch, camera, elapsed):
     now = Mock(return_value=0)
     monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", now)
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     ws = Mock()
     state.attach(ws)
     state.start_webrtc_stream(*CAMERA)
@@ -139,7 +206,7 @@ def test_rebuild_uses_current_token_and_replays_requested_cameras(monkeypatch):
     old_app, new_app = Mock(), Mock()
     make_app = Mock(side_effect=[old_app, new_app])
     monkeypatch.setattr("somfy_protect.websocket.WebSocketApp", make_app)
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     old_ws = SomfyProtectWebsocket(sso, {"mqtt": {}}, None, None, ws_state=state)
     try:
         assert state.attach(old_ws)
@@ -193,7 +260,7 @@ def test_explicit_rejection_rechecks_shared_token_on_rebuild(monkeypatch):
     sso = Mock()
     sso.get_token.return_value = {"access_token": "rejected"}
     sso.refresh_rejected_token.return_value = {"access_token": "current"}
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     first = SomfyProtectWebsocket(sso, {"mqtt": {}}, None, None, ws_state=state)
     try:
         assert state.attach(first)
@@ -214,7 +281,7 @@ def test_explicit_rejection_rechecks_shared_token_on_rebuild(monkeypatch):
 def test_deferred_recovery_runs_if_other_camera_stalls(monkeypatch):
     now = Mock(return_value=0)
     monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", now)
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     ws = Mock()
     state.attach(ws)
     state.start_webrtc_stream(*CAMERA)
@@ -230,7 +297,7 @@ def test_deferred_recovery_runs_if_other_camera_stalls(monkeypatch):
 def test_recovery_quota_and_stop_survive_reconstruction(monkeypatch):
     now = Mock(return_value=0)
     monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", now)
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     state.start_webrtc_stream(*CAMERA)
     for generation in range(3):
         now.return_value = generation * 300
@@ -246,7 +313,7 @@ def test_recovery_quota_and_stop_survive_reconstruction(monkeypatch):
 
 
 def test_stop_during_connection_gap_withdraws_manifest():
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     state.hls_cache = Mock()
     state.start_webrtc_stream(*CAMERA)
     state.stop_webrtc_stream(*CAMERA)
@@ -255,7 +322,7 @@ def test_stop_during_connection_gap_withdraws_manifest():
 
 
 def test_simultaneous_failures_reserve_one_reconstruction():
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     ws = Mock()
     state.attach(ws)
     for camera in (CAMERA, OTHER_CAMERA):
@@ -276,7 +343,7 @@ def test_simultaneous_failures_reserve_one_reconstruction():
 
 
 def test_rest_start_lost_with_socket_still_makes_a_later_null_ambiguous():
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     old, new = Mock(), Mock()
     state.attach(old)
     state.start_webrtc_stream(*CAMERA, "A", use_rest=True)
@@ -293,7 +360,7 @@ def test_mqtt_start_preserves_fresh_stream_but_restarts_stale_video(monkeypatch)
     now = 100
     monkeypatch.setattr("somfy_protect.websocket.state.time.monotonic", lambda: now)
     monkeypatch.setattr("business.mqtt.threading.Timer", Mock())
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     ws = Mock()
     state.attach(ws)
     api = Mock()

@@ -3,7 +3,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -146,7 +145,7 @@ def test_hls_playlist_during_webrtc_recovery(monkeypatch, end):
     """Keep the live window across retries until STOP or the original deadline."""
     now = 100
     monkeypatch.setattr(webrtc, "_hls_time", lambda: now)
-    state = WebsocketState(SimpleNamespace())
+    state = WebsocketState(Mock())
     state.attach(Mock())
     state.start_webrtc_stream("site", "camera")
     cache = state.hls_cache

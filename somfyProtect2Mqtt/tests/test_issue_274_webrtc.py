@@ -1,10 +1,11 @@
 """Tests for issue #274 fixes: SDP profile-level-id and WebRTC stream_stop."""
 
 import asyncio
-import re
-import sys
-from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from somfy_protect.webrtc_handler import WebRTCHandler
 
 
 class TestSdpProfileLevelId:
@@ -96,41 +97,22 @@ class TestStopWebrtcStream:
 class TestHlsSegmentIndexContinuity:
     """HLS segment index must continue monotonically across reconnections."""
 
-    def test_segment_index_continuity(self):
-        with patch.dict(sys.modules, {"cv2": ModuleType("cv2")}):
-            from somfy_protect.webrtc_handler import WebRTCHandler
+    @pytest.mark.parametrize("count", [2, 5])
+    def test_segment_index_continuity(self, count):
+        """Verify successive muxers never reuse a segment URL."""
 
-        handler = WebRTCHandler(None, {}, lambda *_: None, "go2rtc")
-        device_id = "cam_outdoor_2"
+        async def scenario():
+            handler = WebRTCHandler(None, {}, lambda *_: None, "go2rtc")
+            device_id = "cam_outdoor_2"
+            try:
+                for index in range(count):
+                    handler._init_hls_muxer(device_id)
+                    muxer = handler.hls_muxers[device_id]
+                    muxer["video_info"] = (320, 240)
+                    await handler._create_hls_segment(device_id)
+                    assert muxer["current_segment_path"].name == f"segment{index}.ts"
+                    await handler._reset_hls_muxer(device_id)
+            finally:
+                await handler.cleanup()
 
-        # Initialize first muxer
-        with patch("asyncio.create_task"):
-            handler._init_hls_muxer(device_id)
-            assert handler.hls_muxers[device_id]["segment_index"] == 0
-
-            # Simulate segment creation incrementing segment_index
-            handler.hls_muxers[device_id]["segment_index"] = 5
-            handler.device_segment_indices[device_id] = 5
-
-            # Reset / re-initialize muxer (simulating WebRTC reconnection)
-            handler._init_hls_muxer(device_id)
-            # Segment index should start from where it left off (5)
-            assert handler.hls_muxers[device_id]["segment_index"] == 5
-
-    def test_multiple_reconnects_segment_continuity(self):
-        """Verify segment index increments across multiple successive reconnections."""
-        with patch.dict(sys.modules, {"cv2": ModuleType("cv2")}):
-            from somfy_protect.webrtc_handler import WebRTCHandler
-
-        handler = WebRTCHandler(None, {}, lambda *_: None, "go2rtc")
-        device_id = "cam_outdoor_2"
-
-        with patch("asyncio.create_task"):
-            for expected_index in [0, 10, 25, 50]:
-                handler.device_segment_indices[device_id] = expected_index
-                handler._init_hls_muxer(device_id)
-                assert handler.hls_muxers[device_id]["segment_index"] == expected_index
-                # Simulate muxer advancing by 15 segments
-                new_index = expected_index + 15
-                handler.hls_muxers[device_id]["segment_index"] = new_index
-                handler.device_segment_indices[device_id] = new_index
+        asyncio.run(scenario())

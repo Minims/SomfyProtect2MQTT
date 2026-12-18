@@ -789,7 +789,7 @@ wheels = [
 
 [[package]]
 name = "somfyprotect2mqtt"
-version = "2026.12.5a0"
+version = "2026.12.5b0"
 source = { virtual = "." }
 dependencies = [
     { name = "aenum" },
