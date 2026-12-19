@@ -27,6 +27,7 @@ from aiortc.sdp import SessionDescription, candidate_from_sdp
 from business.mqtt import publish_snapshot_bytes
 from PIL import ImageDraw, ImageFont
 from pylibsrtp import Error as SrtpError
+from somfy_protect.ice_consent import configure_consent
 
 # Set PyAV logging level to ERROR to suppress FFmpeg warnings
 av.logging.set_level(av.logging.ERROR)
@@ -640,6 +641,7 @@ class WebRTCHandler:
         # Set remote description
         offer = RTCSessionDescription(sdp=sdp, type=offer_type)
         await pc.setRemoteDescription(offer)
+        configure_consent(pc)
         if LOGGER.isEnabledFor(logging.DEBUG):
             diagnostics = _RtpDiagnostics()
             self._rtp_diagnostics[session_id] = diagnostics

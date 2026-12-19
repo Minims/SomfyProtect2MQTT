@@ -358,17 +358,20 @@ class SomfyProtectWebsocket:
             retry.cancel()
         session_id = self._webrtc_current_sessions.get(context)
         if session_id:
-            self._detach_webrtc_session(session_id)
-            self._close_webrtc_peer(session_id)
-            self.send_websocket_message(
-                {
-                    "key": "video.webrtc.hang_up",
-                    "forward": True,
-                    "site_id": site_id,
-                    "device_id": device_id,
-                    "session_id": session_id,
-                }
-            )
+            self._hang_up_webrtc_session(context, session_id)
+
+    def _hang_up_webrtc_session(self, context, session_id):
+        self._detach_webrtc_session(session_id)
+        self._close_webrtc_peer(session_id)
+        self.send_websocket_message(
+            {
+                "key": "video.webrtc.hang_up",
+                "forward": True,
+                "site_id": context[0],
+                "device_id": context[1],
+                "session_id": session_id,
+            }
+        )
 
     def _cancel_webrtc_request(self, site_id, device_id, request_id):
         if self._webrtc_intents.get((site_id, device_id)) == request_id:
@@ -439,12 +442,13 @@ class SomfyProtectWebsocket:
             timer.cancel()
 
     def _webrtc_signaling_failed(self, context, reason):
+        if not self._webrtc_intent_is_current(context):
+            return
         self._cancel_webrtc_signaling_timer(context)
         pending = self._requested_webrtc_sessions.pop(context, None)
         session_id = self._webrtc_current_sessions.get(context)
         if session_id:
-            self._detach_webrtc_session(session_id)
-            self._close_webrtc_peer(session_id)
+            self._hang_up_webrtc_session(context, session_id)
         LOGGER.warning(f"WebRTC signaling failed for {context}: {reason}")
         if reason == "announcement timeout" and pending and not pending[1]:
             self._recover_webrtc_session(context, pending[0], "announcement_timeout")

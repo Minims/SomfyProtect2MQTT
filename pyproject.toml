@@ -1,6 +1,6 @@
 [project]
 name = "somfyProtect2Mqtt"
-version = "2026.12.5b"
+version = "2026.12.5c"
 description = "Somfy Home Alarm Addon"
 readme = "README.md"
 requires-python = ">=3.14"

@@ -120,6 +120,9 @@ def test_overlapping_offers_preserve_latest_session(monkeypatch):
         handler.device_sessions["camera"] = "old"
 
         class Peer:
+            def getReceivers(self):
+                return []
+
             async def close(self):
                 pass
 
@@ -170,6 +173,9 @@ def test_pending_offer_handles_session_events(monkeypatch, event):
         peers = []
 
         class Peer:
+            def getReceivers(self):
+                return []
+
             def __init__(self, **kwargs):
                 self.candidates = []
                 peers.append(self)
@@ -480,6 +486,35 @@ def test_stop_signals_hangup_once_for_the_current_session():
             }
         ]
         client.webrtc_handler.close_session.assert_awaited_once_with("current")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("announced", [False, True])
+def test_offer_timeout_releases_only_announced_session_before_retry(monkeypatch, announced):
+    """Release the remote session before asking the camera for another offer."""
+
+    async def scenario():
+        client = _websocket_for_reconnect_tests()
+        sent = []
+        client.send_websocket_message = lambda message: not sent.append(message)
+        monkeypatch.setattr("somfy_protect.websocket.asyncio.sleep", AsyncMock())
+        try:
+            client._start_webrtc_stream(*CAMERA, "request")
+            if announced:
+                client._video_webrtc_session(_announcement("accepted", "request"))
+            client._webrtc_signaling_timers[CAMERA]._run()
+            await client._webrtc_reconnect_tasks[CAMERA]
+            assert [message["key"] for message in sent] == (
+                ["video.webrtc.start", "video.webrtc.hang_up", "video.webrtc.start"]
+                if announced
+                else ["video.webrtc.start", "video.webrtc.start"]
+            )
+            if announced:
+                assert sent[1]["session_id"] == "accepted"
+            assert CAMERA in client._webrtc_intents
+        finally:
+            await client._cleanup_webrtc_resources()
 
     asyncio.run(scenario())
 

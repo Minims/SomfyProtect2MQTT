@@ -323,6 +323,11 @@ Compare these with WebRTC keep-alive replies and remote hang-ups.
 Match `phase=consent` requests to incoming STUN responses by protocol and
 `tx`. A missing reply, a late reply (`pending=False`), a STUN error and a
 missing or invalid integrity check can all leave the response counter unchanged.
+Somfy peers allow up to two seconds for each consent response, without
+retransmitting the request. Checks remain spaced four to six seconds apart.
+Consent expires 30 seconds after the last valid response, and an authenticated
+403 response revokes it immediately. This handling is scoped to the Somfy
+peer and uses the pinned aioice 0.15.1 transaction implementation.
 If a Somfy Outdoor Camera plays in HD but stalls in FHD, select HD in
 the Somfy Protect app as a workaround.
 
@@ -331,6 +336,8 @@ seconds. Publishing video over 15 seconds resets the retry budget, so a camera
 that disconnects every 30 seconds can continue recovering. A session lasting
 at least 45 seconds that delivered video also resets the budget on teardown.
 After exhaustion, send a new `stream_start`.
+When an accepted session never sends an offer, the bridge sends a hang-up
+before requesting the next session.
 Repeated MQTT `stream_start` commands are ignored while the WebRTC stream
 has delivered video within the last 15 seconds. To force a restart, send
 `stream_stop` followed by `stream_start`.
