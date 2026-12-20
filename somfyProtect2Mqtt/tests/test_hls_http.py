@@ -3,12 +3,14 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from unittest.mock import Mock
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
 import pytest
 import somfy_protect.webrtc_handler as webrtc
 from somfy_protect.webrtc_handler import HLSHandler, WebRTCHandler
+from somfy_protect.websocket.state import WebsocketState
 
 
 def _get(handler, filename):
@@ -130,8 +132,61 @@ def test_hls_window_preserves_sequence_and_retains_removed_segments(monkeypatch)
         now += 0.002
         assert cache.snapshot("camera", "segment0.ts") is None
         cache.withdraw("camera")
+        cache.register("camera")
         playlist = publish(10, av_tracks)
         assert b"#EXT-X-MEDIA-SEQUENCE:10" in playlist
         assert b"#EXT-X-DISCONTINUITY\n#EXTINF:1.000,\nsegment10.ts" in playlist
     finally:
         asyncio.run(handler.cleanup())
+
+
+@pytest.mark.parametrize("end", ["resume", "stop", "expire"])
+def test_hls_playlist_during_webrtc_recovery(monkeypatch, end):
+    """Keep the live window across retries until STOP or the original deadline."""
+    now = 100
+    monkeypatch.setattr(webrtc, "_hls_time", lambda: now)
+    state = WebsocketState(Mock())
+    state.attach(Mock())
+    state.start_webrtc_stream("site", "camera")
+    cache = state.hls_cache
+    handler = WebRTCHandler(None, {}, lambda _: None, "go2rtc", "127.0.0.1", 0, hls_cache=cache)
+
+    async def scenario():
+        nonlocal now
+        handler.device_sessions["camera"] = "old"
+        handler._init_hls_muxer("camera")
+        handler._start_hls_server("camera")
+        for i in range(8):
+            cache.publish("camera", f"segment{i}.ts", b"video", 1, ("video",), False)
+        cache.indices["camera"] = 8
+        before = _get(handler, "playlist.m3u8")[2]
+        now += 2
+        await handler.close_session("old")
+        assert "camera" not in handler.hls_muxers
+        assert _get(handler, "playlist.m3u8")[::2] == (200, before)
+        if end == "stop":
+            state.stop_webrtc_stream("site", "camera")
+            cache.publish("camera", "segment8.ts", b"late", 1, ("video",), True)
+        elif end == "expire":
+            now += 13
+        else:
+            await handler._reset_hls_muxer("camera")
+            handler._init_hls_muxer("camera")
+            assert _get(handler, "playlist.m3u8")[::2] == (200, before)
+            muxer = handler.hls_muxers["camera"]
+            assert muxer["segment_index"] == 8
+            cache.publish("camera", "segment8.ts", b"new", 1, ("video",), muxer["discontinuity"])
+            status, _, body = _get(handler, "playlist.m3u8")
+            assert status == 200 and body.count(b"#EXTINF:") == 8
+            assert b"#EXT-X-MEDIA-SEQUENCE:1\n" in body
+            assert body.count(b"#EXT-X-DISCONTINUITY\n") == 1
+            assert b"#EXT-X-DISCONTINUITY\n#EXTINF:1.000,\nsegment8.ts" in body
+            return
+        assert _get(handler, "playlist.m3u8")[0] == 503
+        assert _get(handler, "segment7.ts")[2] == b"video"
+
+    with asyncio.Runner() as runner:
+        try:
+            runner.run(scenario())
+        finally:
+            runner.run(handler.cleanup())

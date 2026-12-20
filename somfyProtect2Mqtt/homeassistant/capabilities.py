@@ -603,7 +603,8 @@ DEVICE_CAPABILITIES = {
         "config": {
             "pl_on": "stream_start",
             "pl_off": "stream_stop",
-            "optimistic": "True",
+            "state_on": "ON",
+            "state_off": "OFF",
         },
     },
     "presence": {

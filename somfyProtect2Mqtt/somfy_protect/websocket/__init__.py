@@ -1,6 +1,7 @@
 """Somfy Protect Websocket"""
 
 import asyncio
+import hashlib
 import json
 import logging
 import queue
@@ -23,7 +24,7 @@ from mqtt import MQTTClient
 from oauthlib.oauth2 import MissingTokenError
 from somfy_protect.api import SomfyProtectApi
 from somfy_protect.sso import SomfyProtectSso, read_token_from_file
-from somfy_protect.webrtc_handler import DEFAULT_HLS_HOST, DEFAULT_HLS_PORT, WebRTCHandler
+from somfy_protect.webrtc_handler import DEFAULT_HLS_HOST, DEFAULT_HLS_PORT, HLS_VIDEO_TIMEOUT, WebRTCHandler
 from somfy_protect.websocket.handlers import alarm as alarm_handlers
 from somfy_protect.websocket.handlers import device as device_handlers
 from somfy_protect.websocket.handlers import video as video_handlers
@@ -48,6 +49,13 @@ LOGGER = logging.getLogger(__name__)
 WEBRTC_STABLE_SECONDS = 45
 WEBRTC_SIGNALING_TIMEOUT = 15
 WEBRTC_RETRY_DELAYS = (1, 2, 5)
+
+
+def _session_label(session_id):
+    """Return a stable log identifier without exposing the signaling identifier."""
+    if not isinstance(session_id, str) or not session_id:
+        return "missing"
+    return hashlib.sha256(session_id.encode()).hexdigest()[:12]
 
 
 class SomfyProtectWebsocket:
@@ -87,7 +95,7 @@ class SomfyProtectWebsocket:
         self._webrtc_signaling_timers = {}
         self._webrtc_close_tasks = set()
         self._webrtc_session_started = {}
-        self._webrtc_video_sessions = set()
+        self._webrtc_video_sessions = {}
         self._close_lock = threading.Lock()
         self._closing = False
         self._io_queue = queue.Queue(maxsize=SNAPSHOT_QUEUE_MAXSIZE)
@@ -124,8 +132,6 @@ class SomfyProtectWebsocket:
             on_ping=self._on_ping,
             on_pong=self._on_pong,
         )
-        if ws_state is not None:
-            ws_state.hls_cache = self.webrtc_handler.hls_cache
         self._io_worker.start()
         self.loop_thread.start()
 
@@ -302,7 +308,13 @@ class SomfyProtectWebsocket:
         """Record that a WebRTC session produced video."""
         context = self._current_webrtc_context(session_id)
         if context:
-            self._webrtc_video_sessions.add(session_id)
+            now = time.monotonic()
+            if session_id not in self._webrtc_video_sessions:
+                LOGGER.debug(f"Playable WebRTC video session_ref={_session_label(session_id)}")
+            first_video = self._webrtc_video_sessions.setdefault(session_id, now)
+            # ICE consent may expire before the usual 45-second session threshold.
+            if now - first_video >= HLS_VIDEO_TIMEOUT and self._webrtc_reconnect_attempts.get(context):
+                self._update_webrtc_attempts(context, 0)
             if self.ws_state is not None:
                 self.ws_state.record_video(self, context)
 
@@ -356,17 +368,20 @@ class SomfyProtectWebsocket:
             retry.cancel()
         session_id = self._webrtc_current_sessions.get(context)
         if session_id:
-            self._detach_webrtc_session(session_id)
-            self._close_webrtc_peer(session_id)
-            self.send_websocket_message(
-                {
-                    "key": "video.webrtc.hang_up",
-                    "forward": True,
-                    "site_id": site_id,
-                    "device_id": device_id,
-                    "session_id": session_id,
-                }
-            )
+            self._hang_up_webrtc_session(context, session_id)
+
+    def _hang_up_webrtc_session(self, context, session_id):
+        self._detach_webrtc_session(session_id)
+        self._close_webrtc_peer(session_id)
+        self.send_websocket_message(
+            {
+                "key": "video.webrtc.hang_up",
+                "forward": True,
+                "site_id": context[0],
+                "device_id": context[1],
+                "session_id": session_id,
+            }
+        )
 
     def _cancel_webrtc_request(self, site_id, device_id, request_id):
         if self._webrtc_intents.get((site_id, device_id)) == request_id:
@@ -437,12 +452,13 @@ class SomfyProtectWebsocket:
             timer.cancel()
 
     def _webrtc_signaling_failed(self, context, reason):
+        if not self._webrtc_intent_is_current(context):
+            return
         self._cancel_webrtc_signaling_timer(context)
         pending = self._requested_webrtc_sessions.pop(context, None)
         session_id = self._webrtc_current_sessions.get(context)
         if session_id:
-            self._detach_webrtc_session(session_id)
-            self._close_webrtc_peer(session_id)
+            self._hang_up_webrtc_session(context, session_id)
         LOGGER.warning(f"WebRTC signaling failed for {context}: {reason}")
         if reason == "announcement timeout" and pending and not pending[1]:
             self._recover_webrtc_session(context, pending[0], "announcement_timeout")
@@ -643,8 +659,7 @@ class SomfyProtectWebsocket:
         context = self._current_webrtc_context(session_id)
         self._owned_webrtc_sessions.discard(session_id)
         self._webrtc_session_context.pop(session_id, None)
-        had_video = session_id in self._webrtc_video_sessions
-        self._webrtc_video_sessions.discard(session_id)
+        had_video = self._webrtc_video_sessions.pop(session_id, None) is not None
         started = self._webrtc_session_started.pop(session_id, None)
         if context:
             self._webrtc_current_sessions.pop(context, None)
@@ -658,8 +673,22 @@ class SomfyProtectWebsocket:
     async def _video_webrtc_hang_up(self, message):
         """End a stream and retry only if it was the current session."""
         session_id = message.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            LOGGER.debug("Ignoring WebRTC hang_up reason=missing_or_invalid_session")
+            return
+        if self._current_webrtc_context(session_id) is None:
+            current = self._webrtc_current_sessions.get((message.get("site_id"), message.get("device_id")))
+            LOGGER.debug(
+                f"Ignoring WebRTC hang_up reason=session_not_current "
+                f"session_ref={_session_label(session_id)} current_ref={_session_label(current)}"
+            )
+            return
+        LOGGER.debug(f"Processing WebRTC hang_up session_ref={_session_label(session_id)}")
+        started = self._webrtc_session_started.get(session_id)
         context = self._detach_webrtc_session(session_id)
         if context:
+            duration = f"{time.monotonic() - started:.1f}s" if started is not None else "unknown"
+            LOGGER.info(f"Received video.webrtc.hang_up session={session_id} duration={duration}")
             generation = self._webrtc_intents.get(context)
             reason = await self.webrtc_handler.ice_failure_reason(session_id) if self.ws_state is not None else None
             try:
@@ -669,6 +698,7 @@ class SomfyProtectWebsocket:
                     self._recover_webrtc_session(context, session_id, reason)
 
     def _on_session_failed(self, session_id: str, reason: str) -> None:
+        LOGGER.debug(f"Local WebRTC failure session_ref={_session_label(session_id)} reason={reason}")
         context = self._detach_webrtc_session(session_id)
         if context:
             self._recover_webrtc_session(context, session_id, reason)
@@ -704,6 +734,7 @@ class SomfyProtectWebsocket:
                 with self.ws_state.lock:
                     if self._webrtc_intent_is_current(context):
                         self.ws_state.suspended.add(context)
+                        self.ws_state.mqtt_client.publish_stream_state(*context, False)
             LOGGER.warning(f"WebRTC retry budget exhausted for {context}")
             return
         task = asyncio.create_task(self._reconnect_webrtc_stream(context, attempt))
@@ -728,7 +759,6 @@ class SomfyProtectWebsocket:
 
     def _video_webrtc_keep_alive(self, message):
         """WEBRTC KeepAlive"""
-        LOGGER.info("WEBRTC KeepAlive: {}".format(message))
         site_id = message.get("site_id")
         device_id = message.get("device_id")
         session_id = message.get("session_id")
@@ -744,7 +774,8 @@ class SomfyProtectWebsocket:
             "forward": True,
             "key": "video.webrtc.keep_alive",
         }
-        self.send_websocket_message(keepalive)
+        sent = self.send_websocket_message(keepalive)
+        LOGGER.debug(f"Received video.webrtc.keep_alive session={session_id} reply_sent={sent}")
 
     def _video_webrtc_session(self, message):
         """Match a session announcement to the current camera request."""
@@ -780,6 +811,7 @@ class SomfyProtectWebsocket:
         self._webrtc_session_context[session_id] = context
         self._webrtc_current_sessions[context] = session_id
         self._webrtc_session_started[session_id] = time.monotonic()
+        LOGGER.debug(f"Accepted WebRTC announcement session_ref={_session_label(session_id)}")
         self.webrtc_handler.prepare_session(session_id)
         self._expect_webrtc_signal(context, "offer")
 

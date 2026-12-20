@@ -254,6 +254,7 @@ def ha_discovery_devices(
         device_config["config"].pop("value_template")
     if sensor_name == "stream":
         device_config["config"].pop("value_template")
+        device_config["config"]["state_topic"] = command_topic.removesuffix("/command") + "/state"
     if sensor_name == "presence":
         device_config["config"][
             "state_topic"

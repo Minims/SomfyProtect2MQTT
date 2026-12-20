@@ -196,6 +196,17 @@ To start a stream:
 - Start the stream with `switch.***_stream`.
 - Select `webrtc` as the video backend exposed by Home Assistant/MQTT. The legacy `evostream` backend is deprecated.
 
+If the device API explicitly reports the privacy shutter as closed, the bridge
+rejects `stream_start`, cancels pending WebRTC retries and logs a warning.
+Open the shutter explicitly before starting video. An absent or unknown shutter
+state does not block streaming.
+
+The stream switch uses a separate retained MQTT state at
+`<topic_prefix>/<site_id>/<device_id>/stream/state`. It starts OFF after an
+add-on restart. It turns ON when WebRTC delivers playable video or Evostream
+reports a stream URL. A short automatic retry keeps it ON. STOP or suspended
+WebRTC recovery turns it OFF. Reconnecting to MQTT restores the current state.
+
 After a backend change, the bridge checks that camera after one second and
 publishes the backend reported by Somfy to `<prefix>/<site>/<device>/video_backend`.
 If the value still differs, it checks once more two seconds later. Automations
@@ -263,8 +274,13 @@ minutes apart.
 
 In go2rtc mode the bridge serves HLS on port `8090`. A playlist request returns
 HTTP 503 while waiting for playable video, after STOP, or when the playlist is
-over 15 seconds old. During a session change, segments from the preceding
-playlist remain available briefly so a reader can finish downloading them.
+15 seconds old. During automatic reconnection the bridge keeps the last eight
+segments in the playlist until that deadline. The first new segment starts
+with an HLS discontinuity. Playback can pause while the camera reconnects.
+STOP withdraws the playlist immediately. Previously advertised segment URLs
+remain available briefly for readers already downloading them.
+If the video encoder falls behind and its queue fills up, the bridge drops
+the oldest decoded frame to keep the live view current.
 If audio drifts more than 200 ms from the video clock, the bridge advances
 late audio timestamps or drops excess audio frames to keep HLS segments playable.
 
@@ -306,12 +322,33 @@ totals for parsed, routed and rejected packets by PT. The same line counts SRTP
 decryption failures and RTP parsing errors separately. Compare `Inbound video`
 with the latest RTCP `Sender report video` if available. A missing report leaves
 the camera's transmitted count unknown. Individual RTP packet traces are omitted.
+While connected, debug logs sample the selected ICE route (direct or relay),
+STUN counters and age of the last decoded HLS video frame every two seconds.
+Compare these with WebRTC keep-alive replies and remote hang-ups.
+Debug logs correlate accepted sessions, playable video and local failures using
+`session_ref`. Ignored hang-ups include their rejection reason and, when the
+camera identifiers are present, `current_ref` for the active session.
+Match `phase=consent` requests to incoming STUN responses by protocol and
+`tx`. A missing reply, a late reply (`pending=False`), a STUN error and a
+missing or invalid integrity check can all leave the response counter unchanged.
+Somfy peers allow up to two seconds for each consent response, without
+retransmitting the request. Checks remain spaced four to six seconds apart.
+Consent expires 30 seconds after the last valid response, and an authenticated
+403 response revokes it immediately. This handling is scoped to the Somfy
+peer and uses the pinned aioice 0.15.1 transaction implementation.
 If a Somfy Outdoor Camera plays in HD but stalls in FHD, select HD in
 the Somfy Protect app as a workaround.
 
 If a session ends or the video stalls, the bridge retries after 1, 2 and 5
-seconds. A session that delivers playable video and lasts at least 45 seconds
-resets the retry budget. After exhaustion, send a new `stream_start`.
+seconds. Publishing video over 15 seconds resets the retry budget, so a camera
+that disconnects every 30 seconds can continue recovering. A session lasting
+at least 45 seconds that delivered video also resets the budget on teardown.
+After exhaustion, send a new `stream_start`.
+When an accepted session never sends an offer, the bridge sends a hang-up
+before requesting the next session.
+Repeated MQTT `stream_start` commands are ignored while the WebRTC stream
+has delivered video within the last 15 seconds. To force a restart, send
+`stream_stop` followed by `stream_start`.
 
 Following a WebSocket reconnect, the bridge waits for Somfy's READY event
 before restarting requested streams. Two sessions within two minutes with

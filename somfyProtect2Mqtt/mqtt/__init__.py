@@ -3,6 +3,7 @@
 import json
 import logging
 import ssl
+from threading import Lock
 from time import sleep
 
 import paho.mqtt.client as mqtt
@@ -19,6 +20,9 @@ class MQTTClient:
 
     def __init__(self, config, api, publish_delay=1):
         self.publish_delay = publish_delay
+        self.config = config
+        self._stream_states = {}
+        self._stream_lock = Lock()
 
         self.client = mqtt.Client(client_id=config.get("client-id", "somfy-protect"))
         self.client.on_connect = self.on_connect
@@ -43,7 +47,6 @@ class MQTTClient:
             raise SomfyProtectInitError("Unable to initialize MQTT client") from e
         self.client.loop_start()
 
-        self.config = config
         self.running = True
         self.api = api
 
@@ -57,8 +60,21 @@ class MQTTClient:
                 LOGGER.info("Subscribing to: {}".format(topic))
                 self.client.subscribe(topic)
             self.availability.reset_connection()
+            with self._stream_lock:
+                for topic, payload in self._stream_states.items():
+                    self.client.publish(topic, payload, qos=1, retain=True)
         else:
             LOGGER.info("Not Connected: {}".format(rc))
+
+    def publish_stream_state(self, site_id: str, device_id: str, active: bool | None = None) -> None:
+        """Publish retained switch changes, defaulting to OFF on first discovery."""
+        topic = f"{self.config.get('topic_prefix', 'somfyProtect2mqtt')}/{site_id}/{device_id}/stream/state"
+        with self._stream_lock:
+            payload = "ON" if active else "OFF"
+            if topic in self._stream_states and (active is None or self._stream_states[topic] == payload):
+                return
+            self._stream_states[topic] = payload
+            self.client.publish(topic, payload, qos=1, retain=True)
 
     def on_message(self, _mqttc, _obj, msg):
         """MQTT on_message"""

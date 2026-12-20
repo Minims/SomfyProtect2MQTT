@@ -257,11 +257,10 @@ def test_disconnected_paho_publish_does_not_restore_availability():
     assert tracker.online is False
 
 
-def test_reconnect_requires_state_from_new_connection():
-
+def test_reconnect_requires_state_from_new_connection(monkeypatch):
     publications = []
-    wrapper = MQTTClient.__new__(MQTTClient)
-    wrapper.client = Mock()
+    monkeypatch.setattr("mqtt.mqtt.Client", Mock())
+    wrapper = MQTTClient({}, None)
     wrapper.client.publish.side_effect = lambda topic, payload, **kwargs: (
         publications.append((topic, payload)) or paho.MQTTMessageInfo(1)
     )

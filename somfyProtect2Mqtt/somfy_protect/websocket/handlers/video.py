@@ -37,6 +37,9 @@ def video_stream_ready(websocket_client, message: dict) -> None:
     if websocket_client.streaming_config == "mqtt":
         websocket_client._run_io_task(stream_video_to_mqtt, websocket_client, site_id, device_id, stream_url)
 
+    if site_id and device_id and stream_url:
+        websocket_client.mqtt_client.publish_stream_state(site_id, device_id, True)
+
 
 def stream_video_to_mqtt(websocket_client, site_id: str, device_id: str, stream_url: str) -> None:
     """Stream camera frames and publish snapshots to MQTT."""

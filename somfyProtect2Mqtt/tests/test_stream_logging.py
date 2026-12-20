@@ -5,8 +5,51 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from aioice import stun
 from somfy_protect.webrtc_handler import WebRTCHandler
 from somfy_protect.websocket import SomfyProtectWebsocket
+from utils.log_filters import SecretRedactionFilter
+
+
+@pytest.mark.parametrize(
+    "reply,expected", [("valid", "valid"), ("unsigned", "missing"), ("wrong", "invalid"), ("error", "valid")]
+)
+def test_stun_logs_distinguish_rejected_replies_without_credentials(reply, expected):
+    """Correlate requests and replies without exposing ICE usernames or addresses."""
+    tx = bytes(range(12))
+    conn = SimpleNamespace(remote_password="private-secret")
+    protocol = SimpleNamespace(id=1, transactions={tx: object()})
+    request = stun.Message(stun.Method.BINDING, stun.Class.REQUEST, transaction_id=tx)
+    request.attributes["USERNAME"] = "private-user"
+    response = stun.Message(
+        stun.Method.BINDING, stun.Class.ERROR if reply == "error" else stun.Class.RESPONSE, transaction_id=tx
+    )
+    if reply == "error":
+        response.attributes["ERROR-CODE"] = (400, "Bad Request")
+    if reply != "unsigned":
+        response.add_message_integrity(b"wrong" if reply == "wrong" else b"private-secret")
+
+    def diagnostic(direction, message):
+        record = logging.LogRecord(
+            "aioice.ice",
+            logging.DEBUG,
+            "",
+            1,
+            f"%s %s {direction} %s %s",
+            (conn, protocol, ("192.0.2.1", 1234), stun.parse_message(bytes(message))),
+            None,
+        )
+        SecretRedactionFilter().filter(record)
+        return record.getMessage()
+
+    sent = diagnostic(">", request)
+    received = diagnostic("<", response)
+    assert "private" not in sent + received and "192.0.2.1" not in sent + received
+    assert "phase=connectivity" in sent
+    assert "tx=00010203" in sent and "tx=00010203" in received
+    assert f"integrity={expected}" in received and "pending=True" in received
+    if reply == "error":
+        assert "error=400" in received
 
 
 @pytest.mark.parametrize("key", ["snapshotready", "video.webrtc.answer", "video.webrtc.turn.config"])
