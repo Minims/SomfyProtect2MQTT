@@ -2,17 +2,40 @@ name: Push to Docker.io
 on:
   workflow_dispatch:
   create:
-    tags:
-      - .*
 
 jobs:
   install:
     name: Build & Deploy in docker.io
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
 
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Select image tags
+        id: channel
+        shell: bash
+        run: |
+          channel=dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ "$GITHUB_REF_NAME" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]]; then
+              channel=latest
+            elif [[ ! "$GITHUB_REF_NAME" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+(a|b|rc)[0-9]+$ ]]; then
+              echo "Unsupported release tag" >&2
+              exit 1
+            fi
+          fi
+          {
+            echo "tags<<END_TAGS"
+            for image in minims/somfyprotect2mqtt ghcr.io/minims/somfyprotect2mqtt; do
+              echo "$image:$channel"
+              if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+                echo "$image:$GITHUB_REF_NAME"
+              fi
+            done
+            echo "END_TAGS"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -33,26 +56,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: GitHub Tag Name example
-        run: |
-          echo "Tag name from GITHUB_REF_NAME: $GITHUB_REF_NAME"
-          echo "Tag name from github.ref_name: ${{  github.ref_name }}"
-
       - name: Build test image (amd64)
         run: docker build --platform linux/amd64 -t somfyprotect2mqtt:ci somfyProtect2Mqtt/
 
       - name: Validate runtime dependencies
         run: docker run --rm --entrypoint python somfyprotect2mqtt:ci -c "import paho.mqtt.client"
 
-      # Production versions
+      # Publish the version and its release channel
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
           context: somfyProtect2Mqtt/
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            minims/somfyprotect2mqtt:latest
-            minims/somfyprotect2mqtt:${{  github.ref_name }}
-            ghcr.io/minims/somfyprotect2mqtt:latest
-            ghcr.io/minims/somfyprotect2mqtt:${{  github.ref_name }}
+          tags: ${{ steps.channel.outputs.tags }}

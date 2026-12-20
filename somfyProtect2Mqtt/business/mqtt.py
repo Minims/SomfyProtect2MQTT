@@ -9,7 +9,7 @@ from business.alarm_state import ALARM_STATE_LOCK, alarm_in_progress, end_alarm,
 from business.tempfiles import remove_temp_file, write_temp_bytes
 from homeassistant.ha_discovery import ALARM_STATUS
 from paho.mqtt import client
-from requests import RequestException
+from requests import HTTPError, RequestException
 from somfy_protect.api import ACCESS_LIST, ACTION_LIST, TEST_SIREN_ACTIONS, SomfyProtectApi
 from somfy_protect.api.model import AvailableStatus, Device
 from utils import parse_boolean
@@ -240,6 +240,11 @@ def _handle_access(text_payload, context: MqttContext) -> bool:
     return True
 
 
+def _is_videophone(device) -> bool:
+    definition = getattr(device, "device_definition", None) or {}
+    return "videophone" in (definition.get("type") or "")
+
+
 def _handle_action(text_payload, context: MqttContext) -> bool:
     if text_payload not in ACTION_LIST:
         return False
@@ -263,7 +268,9 @@ def _handle_action(text_payload, context: MqttContext) -> bool:
                 if ws_client:
                     ws_client.stop_webrtc_stream(site_id, device_id)
                 return True
-            if text_payload == "stream_stop" and device.video_backend == "webrtc":
+            if text_payload == "stream_stop" and (
+                device.video_backend == "webrtc" or (device.video_backend is None and _is_videophone(device))
+            ):
                 if not ws_client:
                     LOGGER.warning(f"No websocket client available to stop WebRTC stream for device {device_id}")
                 return True
@@ -306,7 +313,19 @@ def _handle_snapshot(lower_payload, context: MqttContext) -> bool:
     if not parse_boolean(lower_payload):
         return True
     LOGGER.info("Manual Snapshot")
-    context.api.camera_refresh_snapshot(site_id=site_id, device_id=device_id)
+    try:
+        context.api.camera_refresh_snapshot(site_id=site_id, device_id=device_id)
+    except HTTPError as e:
+        if e.response is None or e.response.status_code != 400:
+            raise
+        device = context.api.get_device(site_id=site_id, device_id=device_id)
+        if not _is_videophone(device):
+            raise
+        LOGGER.warning(
+            f"Videophone {device_id} rejected manual snapshot refresh (HTTP 400). "
+            "No fresh snapshot was published; snapshot support must be confirmed for this device."
+        )
+        return True
     response = context.api.camera_snapshot(site_id=site_id, device_id=device_id)
     if response is None:
         LOGGER.warning("Snapshot response missing")

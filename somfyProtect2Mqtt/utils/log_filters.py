@@ -38,7 +38,8 @@ def _stun_summary(record: logging.LogRecord) -> str:
     summary = f"STUN protocol={protocol.id} {direction} {message.message_class.name} tx={tx.hex()[:8]}"
     if not incoming and message.message_class == stun.Class.REQUEST:
         task = getattr(connection, "_query_consent_task", None)
-        if task is not None and task is asyncio.current_task():
+        transaction = protocol.transactions.get(tx)
+        if getattr(transaction, "is_consent", False) or (task is not None and task is asyncio.current_task()):
             summary += " phase=consent"
         elif "USERNAME" in message.attributes:
             summary += " phase=connectivity"

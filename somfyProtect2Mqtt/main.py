@@ -21,7 +21,7 @@ from somfy_protect.websocket.state import WebsocketState
 from somfy_protect_2_mqtt import SomfyProtect2Mqtt
 from utils import read_config_file, setup_logger
 
-VERSION = "2026.12.5"
+VERSION = "2026.12.6a1"
 LOGGER = logging.getLogger(__name__)
 
 # Global flag for shutdown
