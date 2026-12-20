@@ -196,6 +196,11 @@ To start a stream:
 - Start the stream with `switch.***_stream`.
 - Select `webrtc` as the video backend exposed by Home Assistant/MQTT. The legacy `evostream` backend is deprecated.
 
+If the device API explicitly reports the privacy shutter as closed, the bridge
+rejects `stream_start`, cancels pending WebRTC retries and logs a warning.
+Open the shutter explicitly before starting video. An absent or unknown shutter
+state does not block streaming.
+
 The stream switch uses a separate retained MQTT state at
 `<topic_prefix>/<site_id>/<device_id>/stream/state`. It starts OFF after an
 add-on restart. It turns ON when WebRTC delivers playable video or Evostream
@@ -320,6 +325,9 @@ the camera's transmitted count unknown. Individual RTP packet traces are omitted
 While connected, debug logs sample the selected ICE route (direct or relay),
 STUN counters and age of the last decoded HLS video frame every two seconds.
 Compare these with WebRTC keep-alive replies and remote hang-ups.
+Debug logs correlate accepted sessions, playable video and local failures using
+`session_ref`. Ignored hang-ups include their rejection reason and, when the
+camera identifiers are present, `current_ref` for the active session.
 Match `phase=consent` requests to incoming STUN responses by protocol and
 `tx`. A missing reply, a late reply (`pending=False`), a STUN error and a
 missing or invalid integrity check can all leave the response counter unchanged.

@@ -257,6 +257,12 @@ def _handle_action(text_payload, context: MqttContext) -> bool:
                 # Videophones with an unset backend can also have a WebRTC stream.
                 ws_client.stop_webrtc_stream(site_id, device_id)
             device = context.api.get_device(site_id=site_id, device_id=device_id)
+            status = getattr(device, "status", None) or {}
+            if text_payload == "stream_start" and status.get("shutter_state") == "closed":
+                LOGGER.warning(f"Cannot start stream for {device_id} because the privacy shutter is closed")
+                if ws_client:
+                    ws_client.stop_webrtc_stream(site_id, device_id)
+                return True
             if text_payload == "stream_stop" and device.video_backend == "webrtc":
                 if not ws_client:
                     LOGGER.warning(f"No websocket client available to stop WebRTC stream for device {device_id}")

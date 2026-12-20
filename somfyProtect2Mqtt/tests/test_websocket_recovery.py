@@ -19,6 +19,23 @@ CAMERA = ("site", "camera")
 OTHER_CAMERA = ("site", "other")
 
 
+@pytest.mark.parametrize("shutter", ["closed", "opened", None, "unknown"])
+def test_closed_shutter_prevents_stream_requests(monkeypatch, shutter, caplog):
+    """Block only an explicit closed state returned by the device API."""
+    monkeypatch.setattr("business.mqtt.threading.Timer", Mock())
+    api, mqtt = Mock(), Mock()
+    api.get_device.return_value = SimpleNamespace(video_backend="webrtc", status={"shutter_state": shutter})
+    context = MqttContext(api, mqtt, {}, ["root", *CAMERA, "stream", "command"])
+    assert _handle_action("stream_start", context)
+    if shutter == "closed":
+        api.action_device.assert_not_called()
+        mqtt.websocket_state.start_webrtc_stream.assert_not_called()
+        mqtt.websocket_state.stop_webrtc_stream.assert_called_once_with(*CAMERA)
+        assert "privacy shutter is closed" in caplog.text
+    else:
+        api.action_device.assert_called_once_with(site_id="site", device_id="camera", action="stream_start")
+
+
 def test_stream_switch_tracks_playable_video_and_resets_on_restart(monkeypatch):
     """A retained ON must not survive a fresh process without a producer."""
     config = {"topic_prefix": "protect"}

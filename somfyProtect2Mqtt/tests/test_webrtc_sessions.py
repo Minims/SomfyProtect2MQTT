@@ -519,6 +519,27 @@ def test_offer_timeout_releases_only_announced_session_before_retry(monkeypatch,
     asyncio.run(scenario())
 
 
+def test_hangup_diagnostics_keep_session_ownership(caplog):
+    """Ignored hang-ups must be explainable without closing the active peer."""
+
+    async def scenario():
+        client = _websocket_for_reconnect_tests()
+        client._start_webrtc_stream(*CAMERA, "request")
+        client._video_webrtc_session(_announcement("current-private-session", "request"))
+        with caplog.at_level("DEBUG", logger="somfy_protect.websocket"):
+            for session in (None, 42, "foreign-private-session"):
+                await client._video_webrtc_hang_up({**_announcement(session, "request")})
+        assert client._webrtc_current_sessions[CAMERA] == "current-private-session"
+        client.webrtc_handler.close_session.assert_not_awaited()
+        assert "reason=missing_or_invalid_session" in caplog.text
+        assert "reason=session_not_current" in caplog.text
+        assert "foreign-private-session" not in caplog.text
+        assert "current-private-session" not in caplog.text
+        await client._cleanup_webrtc_resources()
+
+    asyncio.run(scenario())
+
+
 def test_stop_cancels_pending_reconnect():
     async def scenario():
         client = _websocket_for_reconnect_tests()

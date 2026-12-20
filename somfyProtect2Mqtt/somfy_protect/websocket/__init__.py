@@ -1,6 +1,7 @@
 """Somfy Protect Websocket"""
 
 import asyncio
+import hashlib
 import json
 import logging
 import queue
@@ -48,6 +49,13 @@ LOGGER = logging.getLogger(__name__)
 WEBRTC_STABLE_SECONDS = 45
 WEBRTC_SIGNALING_TIMEOUT = 15
 WEBRTC_RETRY_DELAYS = (1, 2, 5)
+
+
+def _session_label(session_id):
+    """Return a stable log identifier without exposing the signaling identifier."""
+    if not isinstance(session_id, str) or not session_id:
+        return "missing"
+    return hashlib.sha256(session_id.encode()).hexdigest()[:12]
 
 
 class SomfyProtectWebsocket:
@@ -301,6 +309,8 @@ class SomfyProtectWebsocket:
         context = self._current_webrtc_context(session_id)
         if context:
             now = time.monotonic()
+            if session_id not in self._webrtc_video_sessions:
+                LOGGER.debug(f"Playable WebRTC video session_ref={_session_label(session_id)}")
             first_video = self._webrtc_video_sessions.setdefault(session_id, now)
             # ICE consent may expire before the usual 45-second session threshold.
             if now - first_video >= HLS_VIDEO_TIMEOUT and self._webrtc_reconnect_attempts.get(context):
@@ -663,8 +673,17 @@ class SomfyProtectWebsocket:
     async def _video_webrtc_hang_up(self, message):
         """End a stream and retry only if it was the current session."""
         session_id = message.get("session_id")
-        if not isinstance(session_id, str):
+        if not isinstance(session_id, str) or not session_id:
+            LOGGER.debug("Ignoring WebRTC hang_up reason=missing_or_invalid_session")
             return
+        if self._current_webrtc_context(session_id) is None:
+            current = self._webrtc_current_sessions.get((message.get("site_id"), message.get("device_id")))
+            LOGGER.debug(
+                f"Ignoring WebRTC hang_up reason=session_not_current "
+                f"session_ref={_session_label(session_id)} current_ref={_session_label(current)}"
+            )
+            return
+        LOGGER.debug(f"Processing WebRTC hang_up session_ref={_session_label(session_id)}")
         started = self._webrtc_session_started.get(session_id)
         context = self._detach_webrtc_session(session_id)
         if context:
@@ -679,6 +698,7 @@ class SomfyProtectWebsocket:
                     self._recover_webrtc_session(context, session_id, reason)
 
     def _on_session_failed(self, session_id: str, reason: str) -> None:
+        LOGGER.debug(f"Local WebRTC failure session_ref={_session_label(session_id)} reason={reason}")
         context = self._detach_webrtc_session(session_id)
         if context:
             self._recover_webrtc_session(context, session_id, reason)
@@ -791,6 +811,7 @@ class SomfyProtectWebsocket:
         self._webrtc_session_context[session_id] = context
         self._webrtc_current_sessions[context] = session_id
         self._webrtc_session_started[session_id] = time.monotonic()
+        LOGGER.debug(f"Accepted WebRTC announcement session_ref={_session_label(session_id)}")
         self.webrtc_handler.prepare_session(session_id)
         self._expect_webrtc_signal(context, "offer")
 
