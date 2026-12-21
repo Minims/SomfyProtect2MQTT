@@ -338,6 +338,10 @@ datagrams beyond RTP, so totals need not match. A selected pair that stops
 receiving while the transport and video continue warrants checking the ICE
 nomination and media path. These counters alone do not establish the cause.
 Compare these with WebRTC keep-alive replies and remote hang-ups.
+Repeated identical offers for the same active session preserve its peer and HLS
+stream. Debug logs report a pseudonymized `session_ref`, `negotiating`, `same_sdp`
+and the offer decision, without logging SDP contents. A different offer received
+while negotiation is pending remains ignored and is now identifiable in the logs.
 Debug logs correlate accepted sessions, playable video and local failures using
 `session_ref`. Ignored hang-ups include their rejection reason and, when the
 camera identifiers are present, `current_ref` for the active session.

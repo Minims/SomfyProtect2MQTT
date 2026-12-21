@@ -467,6 +467,7 @@ class WebRTCHandler:
         self.device_sessions = {}
         self._offer_locks = {}
         self._offer_tasks = {}
+        self._session_offers = {}
         self._pending_candidates = {}
         self.turn_configs = {}
         # A TURN credential is issued for the site and carries its own expiry, not for a
@@ -545,9 +546,26 @@ class WebRTCHandler:
         session_id = message.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("Missing WebRTC session identifier")
-        if session_id in self._offer_tasks:
+        offer = message.get("offer", {})
+        if isinstance(offer, str):
+            try:
+                offer = json.loads(offer)
+            except ValueError, RecursionError:
+                offer = None
+        signature = (offer.get("type"), offer.get("sdp")) if isinstance(offer, dict) else None
+        previous = self._session_offers.get(session_id)
+        negotiating = session_id in self._offer_tasks
+        identical = previous is not None and signature == previous
+        session_ref = hashlib.sha256(session_id.encode()).hexdigest()[:12]
+        decision = "ignore_pending" if negotiating else "ignore_duplicate" if identical else "negotiate"
+        LOGGER.debug(
+            f"WebRTC offer session_ref={session_ref} negotiating={negotiating} "
+            f"same_sdp={identical} decision={decision}"
+        )
+        if negotiating or identical:
             return
         self._offer_tasks[session_id] = asyncio.current_task()
+        self._session_offers[session_id] = signature
         self._pending_candidates.setdefault(session_id, [])
         lock = self._offer_locks.setdefault(device_id, asyncio.Lock())
         try:
@@ -564,6 +582,8 @@ class WebRTCHandler:
                 self._on_session_failed(session_id, "negotiation_failed")
             raise
         finally:
+            if session_id not in self.peer_connections:
+                self._session_offers.pop(session_id, None)
             self._offer_tasks.pop(session_id, None)
             self._pending_candidates.pop(session_id, None)
 
@@ -1162,24 +1182,32 @@ class WebRTCHandler:
         Args:
             session_id: WebRTC session ID
         """
-        offer_task = self._offer_tasks.pop(session_id, None)
+        offer_task = self._offer_tasks.get(session_id)
         if offer_task is not None and offer_task is not asyncio.current_task():
+            self._offer_tasks.pop(session_id, None)
             offer_task.cancel()
             await asyncio.gather(offer_task, return_exceptions=True)
         self._pending_candidates.pop(session_id, None)
+        if offer_task is not asyncio.current_task():
+            self._session_offers.pop(session_id, None)
         pc = self.peer_connections.pop(session_id, None)
         self.turn_configs.pop(session_id, None)
-        for device_id, current_session in list(self.device_sessions.items()):
-            if current_session == session_id:
-                self.device_sessions.pop(device_id, None)
-                await self._reset_hls_muxer(device_id)
-        if pc is not None:
-            try:
-                if session_id in self._rtp_diagnostics:
-                    await self._session_statistics(session_id, pc)
-            finally:
-                await pc.close()
-            LOGGER.info(f"Closed and removed peer connection for session {session_id}")
+        try:
+            for device_id, current_session in list(self.device_sessions.items()):
+                if current_session == session_id:
+                    self.device_sessions.pop(device_id, None)
+                    await self._reset_hls_muxer(device_id)
+            if pc is not None and session_id in self._rtp_diagnostics:
+                await self._session_statistics(session_id, pc)
+        finally:
+            if pc is not None:
+                closing = asyncio.create_task(pc.close())
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    await closing
+                    raise
+                LOGGER.info(f"Closed and removed peer connection for session {session_id}")
 
     async def cleanup(self, preserve_hls=False):
         """
@@ -1218,6 +1246,7 @@ class WebRTCHandler:
         if hasattr(self, "turn_configs"):
             self.turn_configs.clear()
         self._pending_candidates.clear()
+        self._session_offers.clear()
 
         for device_id in list(self.hls_muxers):
             await self._reset_hls_muxer(device_id)
@@ -1280,17 +1309,19 @@ class WebRTCHandler:
             return
         for task in muxer["tasks"]:
             task.cancel()
-        await asyncio.gather(*muxer["tasks"], return_exceptions=True)
-        container = muxer.get("container")
-        if container is not None:
-            try:
-                container.close()
-            except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
-                LOGGER.warning(f"Unable to close HLS container for {device_id}: {e}")
         try:
-            shutil.rmtree(muxer["temp_dir"])
-        except OSError as e:
-            LOGGER.warning(f"Unable to remove HLS files for {device_id}: {e}")
+            await asyncio.gather(*muxer["tasks"], return_exceptions=True)
+        finally:
+            container = muxer.get("container")
+            if container is not None:
+                try:
+                    container.close()
+                except (av.FFmpegError, OSError, RuntimeError, ValueError) as e:
+                    LOGGER.warning(f"Unable to close HLS container for {device_id}: {e}")
+            try:
+                shutil.rmtree(muxer["temp_dir"])
+            except OSError as e:
+                LOGGER.warning(f"Unable to remove HLS files for {device_id}: {e}")
 
     def _init_hls_muxer(self, device_id):
         """Initialize HLS muxer for a device"""
