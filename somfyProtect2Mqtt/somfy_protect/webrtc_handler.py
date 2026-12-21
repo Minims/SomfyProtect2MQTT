@@ -1,6 +1,7 @@
 """WebRTC Handler for Somfy Protect Cameras"""
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -906,10 +907,13 @@ class WebRTCHandler:
             local = report[pair.localCandidateId].candidateType
             remote = report[pair.remoteCandidateId].candidateType
             route = "relay" if "relay" in (local, remote) else "direct"
+            pair_ref = hashlib.sha256(pair.id.encode()).hexdigest()[:12]
             LOGGER.debug(
                 f"ICE session={session_id} route={route} local={local} remote={remote} "
                 f"STUN requests_sent={pair.requestsSent} requests_received={pair.requestsReceived} "
                 f"responses_received={pair.responsesReceived} consent_sent={pair.consentRequestsSent} "
+                f"pair_ref={pair_ref} pair_rx_packets={pair.packetsReceived} pair_rx_bytes={pair.bytesReceived} "
+                f"transport_rx_packets={transport.packetsReceived} transport_rx_bytes={transport.bytesReceived} "
                 f"last_video_age={age}"
             )
 

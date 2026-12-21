@@ -35,6 +35,47 @@ def test_pli_on_rtx_uses_primary_ssrc():
     receiver._send_rtcp_pli.assert_awaited_once_with(111)
 
 
+def test_ice_route_reports_pair_and_transport_progress_without_addresses(caplog):
+    """Make a stalled selected pair distinguishable from overall receive progress."""
+    handler = WebRTCHandler(None, {}, lambda _: None)
+    pair = SimpleNamespace(
+        type="candidate-pair",
+        id="private-pair-id",
+        localCandidateId="local",
+        remoteCandidateId="remote",
+        requestsSent=1,
+        requestsReceived=2,
+        responsesReceived=1,
+        consentRequestsSent=3,
+        packetsReceived=10,
+        bytesReceived=1000,
+    )
+    transport = SimpleNamespace(
+        type="transport", selectedCandidatePairId="pair", packetsReceived=15, bytesReceived=1500
+    )
+    report = {
+        "pair": pair,
+        "transport": transport,
+        "local": SimpleNamespace(type="local-candidate", candidateType="host", address="192.0.2.1", port=1234),
+        "remote": SimpleNamespace(type="remote-candidate", candidateType="host", address="192.0.2.2", port=5678),
+    }
+    try:
+        with caplog.at_level(logging.DEBUG, logger="somfy_protect.webrtc_handler"):
+            handler._log_ice_route("session", report, "camera")
+            transport.packetsReceived, transport.bytesReceived = 25, 2500
+            handler._log_ice_route("session", report, "camera")
+            pair.id = "private-replacement-id"
+            handler._log_ice_route("session", report, "camera")
+        lines = [record.message for record in caplog.records if record.message.startswith("ICE session=")]
+        assert "pair_rx_packets=10 pair_rx_bytes=1000 transport_rx_packets=15 transport_rx_bytes=1500" in lines[0]
+        assert "pair_rx_packets=10 pair_rx_bytes=1000 transport_rx_packets=25 transport_rx_bytes=2500" in lines[1]
+        refs = [re.search(r"pair_ref=([a-f0-9]{12})", line).group(1) for line in lines]
+        assert refs[0] == refs[1] and refs[2] != refs[1]
+        assert "192.0.2." not in caplog.text and "private-" not in caplog.text
+    finally:
+        asyncio.run(handler.cleanup())
+
+
 @pytest.mark.parametrize(
     "discovery,inbound,reason", [(False, 0, "ice_failed"), (True, 1, "ice_failed"), (True, 0, "ice_no_inbound")]
 )
@@ -117,8 +158,16 @@ def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio, capl
                     await camera.addIceCandidate(candidate)
             await asyncio.wait_for(asyncio.gather(frame.wait(), pli.wait()), timeout=6)
             async with asyncio.timeout(4):
-                while "ICE session=local route=direct" not in caplog.text:
+                while True:
+                    counts = re.findall(
+                        r"pair_rx_packets=(\d+) pair_rx_bytes=(\d+) "
+                        r"transport_rx_packets=(\d+) transport_rx_bytes=(\d+)",
+                        caplog.text,
+                    )
+                    if any(all(int(value) > 0 for value in sample) for sample in counts):
+                        break
                     await asyncio.sleep(0.05)
+            assert "ICE session=local route=direct" in caplog.text
             assert "responses_received=" in caplog.text and "consent_sent=" in caplog.text
             # A valid SRTP packet with an unnegotiated PT is silently dropped by aiortc.
             unknown = RtpPacket(payload_type=120, ssrc=12345, payload=b"private-payload").serialize()

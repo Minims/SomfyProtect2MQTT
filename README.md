@@ -331,6 +331,12 @@ with the latest RTCP `Sender report video` if available. A missing report leaves
 the camera's transmitted count unknown. Individual RTP packet traces are omitted.
 While connected, debug logs sample the selected ICE route (direct or relay),
 STUN counters and age of the last decoded HLS video frame every two seconds.
+The same line includes `pair_ref`, `pair_rx_packets`, `pair_rx_bytes`,
+`transport_rx_packets` and `transport_rx_bytes`. Compare their progress across
+several samples with the same session and `pair_ref`. The transport includes
+datagrams beyond RTP, so totals need not match. A selected pair that stops
+receiving while the transport and video continue warrants checking the ICE
+nomination and media path. These counters alone do not establish the cause.
 Compare these with WebRTC keep-alive replies and remote hang-ups.
 Debug logs correlate accepted sessions, playable video and local failures using
 `session_ref`. Ignored hang-ups include their rejection reason and, when the
