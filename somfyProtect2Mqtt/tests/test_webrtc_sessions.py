@@ -1,6 +1,8 @@
 """ICE parsing and isolation of successive camera sessions."""
 
 import asyncio
+import json
+import logging
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -754,5 +756,187 @@ def test_video_wait_timeout_closes_session(monkeypatch):
         assert "camera" not in handler.hls_muxers
         pc.close.assert_awaited_once()
         await handler.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("during_negotiation", [False, True])
+@pytest.mark.parametrize("different_sdp", [False, True])
+def test_repeated_offer_preserves_peer_or_reports_change(monkeypatch, caplog, during_negotiation, different_sdp):
+    async def scenario():
+        handler = WebRTCHandler(None, {}, lambda _: None)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        peer = SimpleNamespace(close=AsyncMock())
+        resets = AsyncMock()
+        monkeypatch.setattr(handler, "_reset_hls_muxer", resets)
+
+        async def negotiate(message):
+            previous = handler.device_sessions.get("camera")
+            if previous:
+                await handler.close_session(previous)
+            handler.peer_connections["private-session"] = peer
+            handler.device_sessions["camera"] = "private-session"
+            entered.set()
+            await resume.wait()
+
+        negotiate_mock = AsyncMock(side_effect=negotiate)
+        monkeypatch.setattr(handler, "_handle_offer", negotiate_mock)
+        message = {
+            "device_id": "camera",
+            "site_id": "home",
+            "session_id": "private-session",
+            "offer": {"type": "offer", "sdp": "private-original-sdp"},
+        }
+        repeated = dict(
+            message,
+            offer=json.dumps(
+                {
+                    "type": "offer",
+                    "sdp": "private-changed-sdp" if different_sdp else "private-original-sdp",
+                }
+            ),
+        )
+        try:
+            with caplog.at_level(logging.DEBUG, logger="somfy_protect.webrtc_handler"):
+                first = asyncio.create_task(handler.handle_offer(message))
+                await asyncio.wait_for(entered.wait(), 1)
+                if not during_negotiation:
+                    resume.set()
+                    await first
+                await handler.handle_offer(repeated)
+                assert negotiate_mock.await_count == (2 if different_sdp and not during_negotiation else 1)
+                assert peer.close.await_count == (1 if different_sdp and not during_negotiation else 0)
+                assert resets.await_count == peer.close.await_count
+                resume.set()
+                await first
+                assert handler.peer_connections["private-session"] is peer
+                lines = [r.message for r in caplog.records if r.message.startswith("WebRTC offer session_ref=")]
+                assert f"same_sdp={not different_sdp}" in lines[-1]
+                assert "private-" not in " ".join(lines)
+                await handler.close_session("private-session")
+                assert not handler._session_offers
+        finally:
+            resume.set()
+            await handler.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("payload", ["{", "1" * 4500, "[" * 1500])
+def test_malformed_offer_keeps_failure_cleanup_or_pending_negotiation(monkeypatch, pending, payload):
+    async def scenario():
+        failed = Mock()
+        handler = WebRTCHandler(None, {}, lambda _: None, on_session_failed=failed)
+        handler.prepare_session("s")
+        message = {"device_id": "camera", "site_id": "home", "session_id": "s", "offer": payload}
+        try:
+            if pending:
+                entered, resume = asyncio.Event(), asyncio.Event()
+
+                async def negotiate(_):
+                    entered.set()
+                    await resume.wait()
+
+                monkeypatch.setattr(handler, "_handle_offer", negotiate)
+                valid = dict(message, offer={"sdp": "v=0", "type": "offer"})
+                task = asyncio.create_task(handler.handle_offer(valid))
+                await asyncio.wait_for(entered.wait(), 1)
+                await handler.handle_offer(message)
+                assert not task.done()
+                failed.assert_not_called()
+                resume.set()
+                await task
+            else:
+                with pytest.raises((ValueError, RecursionError)):
+                    await handler.handle_offer(message)
+                failed.assert_called_once_with("s", "negotiation_failed")
+            assert not handler._pending_candidates
+            assert not handler._offer_tasks
+            assert not handler._session_offers
+        finally:
+            await handler.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["muxer_reset", "peer_close"])
+def test_hangup_during_same_session_replacement_closes_previous_peer(monkeypatch, phase):
+    async def scenario():
+        handler = WebRTCHandler(None, {}, lambda _: None)
+        closed = asyncio.Event()
+        resetting = asyncio.Event()
+
+        async def close():
+            if phase == "peer_close":
+                resetting.set()
+                await asyncio.sleep(0.02)
+            closed.set()
+
+        peer = SimpleNamespace(close=AsyncMock(side_effect=close))
+        handler.peer_connections["s"] = peer
+        handler.device_sessions["camera"] = "s"
+        handler._session_offers["s"] = ("offer", "old")
+
+        async def reset(_):
+            if phase == "muxer_reset":
+                resetting.set()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(handler, "_reset_hls_muxer", reset)
+        task = asyncio.create_task(
+            handler.handle_offer(
+                {
+                    "device_id": "camera",
+                    "site_id": "home",
+                    "session_id": "s",
+                    "offer": {"type": "offer", "sdp": "new"},
+                }
+            )
+        )
+        await asyncio.wait_for(resetting.wait(), 1)
+        try:
+            await asyncio.wait_for(handler.close_session("s"), 1)
+            assert task.cancelled()
+            peer.close.assert_awaited_once()
+            assert closed.is_set()
+            assert not handler.peer_connections
+            assert not handler._session_offers
+            assert not handler._offer_tasks
+        finally:
+            await handler.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_hls_reset_releases_container_and_directory(tmp_path):
+    async def scenario():
+        handler = WebRTCHandler(None, {}, lambda _: None)
+        started, cancelling = asyncio.Event(), asyncio.Event()
+
+        async def worker():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelling.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(worker())
+        await started.wait()
+        directory = tmp_path / "muxer"
+        directory.mkdir()
+        container = Mock()
+        handler.hls_muxers["camera"] = {"tasks": {task}, "container": container, "temp_dir": str(directory)}
+        reset = asyncio.create_task(handler._reset_hls_muxer("camera"))
+        await asyncio.wait_for(cancelling.wait(), 1)
+        reset.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await reset
+            container.close.assert_called_once()
+            assert not directory.exists()
+        finally:
+            await handler.cleanup()
 
     asyncio.run(scenario())
