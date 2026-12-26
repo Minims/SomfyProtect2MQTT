@@ -30,7 +30,7 @@ async def connected_pair(monkeypatch):
         await asyncio.gather(a.close(), b.close())
 
 
-@pytest.mark.parametrize("delay", [0.9, 1.4])
+@pytest.mark.parametrize("delay", [0.9, 1.4, 3.05])
 def test_somfy_accepts_delayed_authenticated_reply_without_retransmitting(monkeypatch, delay):
     from somfy_protect.ice_consent import _request_consent
 
@@ -253,5 +253,140 @@ def test_check_spacing_does_not_add_response_latency(monkeypatch):
             finally:
                 for timer in timers:
                     timer.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_overlapping_out_of_order_replies_renew_consent_and_keep_phase(monkeypatch):
+    """Keep earlier requests pending while newer consent checks are sent."""
+    import logging
+
+    from somfy_protect import ice_consent
+    from utils.log_filters import _stun_summary
+
+    monkeypatch.setattr(ice_consent, "CONSENT_INTERVAL", 0.03)
+    monkeypatch.setattr(ice_consent, "CONSENT_EXPIRY", 0.3)
+    monkeypatch.setattr(ice_consent, "CONSENT_RESPONSE_TIMEOUT", 0.3)
+    monkeypatch.setattr(ice_consent.random, "uniform", lambda *_: 1)
+
+    async def scenario():
+        async with connected_pair(monkeypatch) as (a, b):
+            loop = asyncio.get_running_loop()
+            requests, replies, timers, summaries = [], [], [], []
+            respond = b.request_received
+            pair = a._nominated[1]
+            send = pair.protocol.send_stun
+
+            def record_send(message, addr):
+                record = logging.LogRecord(
+                    "aioice.ice", logging.DEBUG, "", 1, "%s %s > %s %s", (a, pair.protocol, addr, message), None
+                )
+                summaries.append(_stun_summary(record))
+                send(message, addr)
+
+            pair.protocol.send_stun = record_send
+
+            def receive(request, addr, protocol):
+                requests.append(request.transaction_id)
+
+                def reply():
+                    replies.append(request.transaction_id)
+                    respond(request, addr, protocol)
+
+                # First request is answered after the next two requests.
+                timers.append(loop.call_later(0.11 if len(requests) % 3 == 1 else 0.01, reply))
+
+            b.request_received = receive
+            try:
+                await asyncio.sleep(0.45)
+                assert not a._closed
+                assert len(requests) == len(set(requests)) >= 8
+                assert replies.index(requests[0]) > replies.index(requests[1])
+                assert pair.stats.responses_received >= 8
+                assert all("phase=consent" in line for line in summaries)
+                await a.close()
+                assert not pair.protocol.transactions
+            finally:
+                for timer in timers:
+                    timer.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_old_route_revocation_does_not_close_new_selected_pair(monkeypatch):
+    """Only the currently selected route can revoke its consent."""
+    from somfy_protect import ice_consent
+
+    monkeypatch.setattr(ice_consent, "CONSENT_INTERVAL", 0.03)
+    monkeypatch.setattr(ice_consent, "CONSENT_EXPIRY", 0.3)
+
+    async def scenario():
+        async with connected_pair(monkeypatch) as (a, b), connected_pair(monkeypatch) as (c, d):
+            loop = asyncio.get_running_loop()
+            old = a._nominated[1]
+            new = ice.CandidatePair(old.protocol, c._nominated[1].remote_candidate)
+            timers = []
+
+            def revoke_old(request, addr, protocol):
+                a._nominated[1] = new
+                response = stun.Message(stun.Method.BINDING, stun.Class.ERROR, transaction_id=request.transaction_id)
+                response.attributes["ERROR-CODE"] = (403, "Forbidden")
+                response.add_message_integrity(b.local_password.encode())
+                timers.append(loop.call_later(0.1, protocol.send_stun, response, addr))
+
+            def reply_new(request, addr, protocol):
+                response = stun.Message(stun.Method.BINDING, stun.Class.RESPONSE, transaction_id=request.transaction_id)
+                response.add_message_integrity(b.local_password.encode())
+                protocol.send_stun(response, addr)
+
+            b.request_received = revoke_old
+            d.request_received = reply_new
+            try:
+                await asyncio.sleep(0.2)
+                assert new.stats.responses_received >= 1
+                assert not a._closed
+            finally:
+                for timer in timers:
+                    timer.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_event_loop_delay_does_not_extend_consent(monkeypatch):
+    """Expiry follows authenticated receipt rather than coroutine resumption."""
+    import time
+
+    from somfy_protect import ice_consent
+
+    monkeypatch.setattr(ice_consent, "CONSENT_INTERVAL", 0.02)
+    monkeypatch.setattr(ice_consent, "CONSENT_EXPIRY", 0.3)
+
+    async def scenario():
+        async with connected_pair(monkeypatch) as (a, b):
+            loop = asyncio.get_running_loop()
+            protocol = a._nominated[1].protocol
+            receive, respond = protocol.datagram_received, b.request_received
+            receipts = []
+
+            def delayed_resume(data, addr):
+                message = stun.parse_message(data)
+                transaction = protocol.transactions.get(message.transaction_id)
+                receive(data, addr)
+                if getattr(transaction, "is_consent", False) and not receipts:
+                    receipts.append(loop.time())
+                    time.sleep(0.12)
+
+            protocol.datagram_received = delayed_resume
+
+            def reply_once(*args):
+                b.request_received = lambda *_: None
+                respond(*args)
+
+            b.request_received = reply_once
+            async with asyncio.timeout(0.7):
+                while not a._closed:
+                    await asyncio.sleep(0.005)
+            assert len(receipts) == 1
+            assert 0.29 <= loop.time() - receipts[0] < 0.38
 
     asyncio.run(scenario())

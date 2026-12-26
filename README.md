@@ -201,6 +201,13 @@ rejects `stream_start`, cancels pending WebRTC retries and logs a warning.
 Open the shutter explicitly before starting video. An absent or unknown shutter
 state does not block streaming.
 
+For an identified videophone with an unset video backend, STOP closes its
+WebRTC stream without sending the unsupported REST stop action. Evostream
+and devices with an unknown type retain their existing stop behavior.
+If a videophone rejects manual snapshot refresh with HTTP 400, the bridge
+logs a warning and publishes no image. It does not substitute an old event
+image or remove snapshot controls based solely on that response.
+
 The stream switch uses a separate retained MQTT state at
 `<topic_prefix>/<site_id>/<device_id>/stream/state`. It starts OFF after an
 add-on restart. It turns ON when WebRTC delivers playable video or Evostream
@@ -324,15 +331,26 @@ with the latest RTCP `Sender report video` if available. A missing report leaves
 the camera's transmitted count unknown. Individual RTP packet traces are omitted.
 While connected, debug logs sample the selected ICE route (direct or relay),
 STUN counters and age of the last decoded HLS video frame every two seconds.
+The same line includes `pair_ref`, `pair_rx_packets`, `pair_rx_bytes`,
+`transport_rx_packets` and `transport_rx_bytes`. Compare their progress across
+several samples with the same session and `pair_ref`. The transport includes
+datagrams beyond RTP, so totals need not match. A selected pair that stops
+receiving while the transport and video continue warrants checking the ICE
+nomination and media path. These counters alone do not establish the cause.
 Compare these with WebRTC keep-alive replies and remote hang-ups.
+Repeated identical offers for the same active session preserve its peer and HLS
+stream. Debug logs report a pseudonymized `session_ref`, `negotiating`, `same_sdp`
+and the offer decision, without logging SDP contents. A different offer received
+while negotiation is pending remains ignored and is now identifiable in the logs.
 Debug logs correlate accepted sessions, playable video and local failures using
 `session_ref`. Ignored hang-ups include their rejection reason and, when the
 camera identifiers are present, `current_ref` for the active session.
 Match `phase=consent` requests to incoming STUN responses by protocol and
 `tx`. A missing reply, a late reply (`pending=False`), a STUN error and a
 missing or invalid integrity check can all leave the response counter unchanged.
-Somfy peers allow up to two seconds for each consent response, without
-retransmitting the request. Checks remain spaced four to six seconds apart.
+Consent requests remain pending for up to 30 seconds without retransmission.
+New checks are sent every four to six seconds while earlier requests remain
+pending, so valid replies to earlier requests can renew consent.
 Consent expires 30 seconds after the last valid response, and an authenticated
 403 response revokes it immediately. This handling is scoped to the Somfy
 peer and uses the pinned aioice 0.15.1 transaction implementation.
@@ -349,6 +367,10 @@ before requesting the next session.
 Repeated MQTT `stream_start` commands are ignored while the WebRTC stream
 has delivered video within the last 15 seconds. To force a restart, send
 `stream_stop` followed by `stream_start`.
+
+When Somfy renews the access token, the bridge reconnects the WebSocket
+with the new token once no camera is streaming, negotiating or retrying.
+This reconnect does not count toward the ICE recovery limit.
 
 Following a WebSocket reconnect, the bridge waits for Somfy's READY event
 before restarting requested streams. Two sessions within two minutes with

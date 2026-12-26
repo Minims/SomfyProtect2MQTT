@@ -160,6 +160,19 @@ Keep changes small, follow existing patterns, and update docs if behavior change
 - Python version target is 3.14+ (see `pyproject.toml`).
 - Dev dependencies include black, isort, pylint (see `somfyProtect2Mqtt/requirements/dev.txt`).
 
+## Home Assistant Add-on Releases
+
+- Add-on packaging lives in `Minims/homeassistant-addons`, separately from this application repository.
+- Check stable and second-account variants when fixing packaging issues; also check dev for regressions.
+- Keep the source tag in each add-on Dockerfile (`VERSION` for stable and second account, `SOMFY_REF` for dev).
+  Omit both from `build.yaml` because Supervisor passes build arguments that override Dockerfile defaults (#329).
+- An add-on packaging release can bump `config.yaml` without changing the published application source tag.
+  Do not assume the add-on version (`BUILD_VERSION`) is an application tag.
+- For a coordinated release, publish and verify the application tag before pushing the three add-on Dockerfiles.
+  Update the shared changelog in `SomfyProtect2MQTT/CHANGELOG.md` once.
+- In the add-on repository, run `bash tests/test_somfyprotect_build.sh`, `bash tests/test_somfyprotect_config.sh`
+  and `python -m unittest discover -s SomfyProtect2MQTT-dev/tests` before release (requires yq).
+
 ## Safe Changes Checklist
 
 - Run formatters (Black/Isort) for modified Python files.
