@@ -21,7 +21,7 @@ from somfy_protect.websocket.state import WebsocketState
 from somfy_protect_2_mqtt import SomfyProtect2Mqtt
 from utils import read_config_file, setup_logger
 
-VERSION = "2026.12.6"
+VERSION = "2026.12.8"
 LOGGER = logging.getLogger(__name__)
 
 # Global flag for shutdown
@@ -157,7 +157,8 @@ if __name__ == "__main__":
         last_wss_restart = time.monotonic()
         last_api_restart = time.monotonic()
         while not shutdown_event.wait(1):
-            recovery = websocket_state.reserve_recovery()
+            access_token = SSO.get_token(blocking=False).get("access_token")
+            recovery = websocket_state.reserve_recovery(access_token)
             if recovery is not None:
                 recovery.request_reconnect()
 

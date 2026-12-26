@@ -368,6 +368,10 @@ Repeated MQTT `stream_start` commands are ignored while the WebRTC stream
 has delivered video within the last 15 seconds. To force a restart, send
 `stream_stop` followed by `stream_start`.
 
+When Somfy renews the access token, the bridge reconnects the WebSocket
+with the new token once no camera is streaming, negotiating or retrying.
+This reconnect does not count toward the ICE recovery limit.
+
 Following a WebSocket reconnect, the bridge waits for Somfy's READY event
 before restarting requested streams. Two sessions within two minutes with
 successful STUN discovery and unanswered ICE checks can trigger a WebSocket

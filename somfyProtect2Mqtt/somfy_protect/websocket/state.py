@@ -161,10 +161,22 @@ class WebsocketState:
             self._pending_recovery[camera] = now + ICE_FAILURE_WINDOW
             return True
 
-    def reserve_recovery(self):
+    def reserve_recovery(self, access_token: str | None = None):
         """Reserve one restart for the current connection if its streams allow it."""
         with self.lock:
-            if self.instance is None or not self._pending_recovery:
+            instance = self.instance
+            if instance is None or self.stopping:
+                return None
+            if not self._pending_recovery:
+                # Unsuspended requests include streams still negotiating or retrying.
+                if (
+                    access_token
+                    and access_token != instance.token.get("access_token")
+                    and self.intents.keys() <= self.suspended
+                ):
+                    self.detach(instance)
+                    LOGGER.info("Reconnecting idle WebSocket after access token refresh")
+                    return instance
                 return None
             now = time.monotonic()
             eligible = []
@@ -192,7 +204,6 @@ class WebsocketState:
                 return None
 
             self._recoveries.append(now)
-            instance = self.instance
             for camera in eligible:
                 self._clear_camera_recovery(camera)
             self.detach(instance)

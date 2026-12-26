@@ -235,11 +235,14 @@ class SomfyProtectSso:
         """Expose the underlying OAuth2 session."""
         return self._oauth
 
-    def get_token(self) -> Dict[str, Any]:
-        """Return a shallow copy of the current token."""
-        with self._oauth_lock:
-            token = self._oauth.token or {}
-            return dict(token)
+    def get_token(self, *, blocking: bool = True) -> Dict[str, Any]:
+        """Return a token copy, or an empty dict if a nonblocking read is busy."""
+        if not self._oauth_lock.acquire(blocking=blocking):
+            return {}
+        try:
+            return dict(self._oauth.token or {})
+        finally:
+            self._oauth_lock.release()
 
     def set_token(self, token: Dict[str, Any]) -> Dict[str, Any]:
         """Persist a new token in the shared OAuth session."""
