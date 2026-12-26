@@ -542,6 +542,63 @@ def test_hangup_diagnostics_keep_session_ownership(caplog):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("end", ["stop", "remote", "replace", "failure", "shutdown"])
+def test_keep_alive_follows_playable_session(monkeypatch, caplog, end):
+    """Send one keep-alive every 30 seconds until the active session ends."""
+
+    async def scenario():
+        client = _websocket_for_reconnect_tests()
+        now = client.loop.time()
+        monkeypatch.setattr(client.loop, "time", lambda: now)
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+            # Run due timers, then resume after their callbacks.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        client._start_webrtc_stream(*CAMERA, "request")
+        message = _announcement("stream", "request")
+        client._video_webrtc_session(message)
+        await client._video_webrtc_offer(message)
+        sent = []
+        client.send_websocket_message = lambda payload: sent.append(payload) is None
+        client._mark_webrtc_video_received("stream")
+        await advance(29)
+        client._mark_webrtc_video_received("stream")
+        assert not sent
+        expected = {"key": "video.webrtc.keep_alive", "session_id": "stream", "forward": True}
+        await advance(1)
+        assert sent == [expected]
+        await advance(30)
+        assert sent == [expected, expected]
+        if end == "stop":
+            client._stop_webrtc_stream(*CAMERA)
+            assert sent[-1]["key"] == "video.webrtc.hang_up"
+        elif end == "remote":
+            with caplog.at_level(logging.DEBUG):
+                await client._video_webrtc_hang_up({**message, "cause": "test_reason"})
+            assert "cause=test_reason" in caplog.text
+        elif end == "replace":
+            client._start_webrtc_stream(*CAMERA, "new")
+            client._video_webrtc_session(_announcement("replacement", "new"))
+            await client._video_webrtc_offer(_announcement("replacement", "new"))
+            client._mark_webrtc_video_received("replacement")
+        elif end == "failure":
+            client._on_session_failed("stream", "ice_failed")
+        else:
+            await client._cleanup_webrtc_resources()
+        sent.clear()
+        await advance(30)
+        assert [item for item in sent if item["key"] == "video.webrtc.keep_alive"] == (
+            [{**expected, "session_id": "replacement"}] if end == "replace" else []
+        )
+        await client._cleanup_webrtc_resources()
+
+    asyncio.run(scenario())
+
+
 def test_stop_cancels_pending_reconnect():
     async def scenario():
         client = _websocket_for_reconnect_tests()

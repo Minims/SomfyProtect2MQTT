@@ -337,7 +337,10 @@ several samples with the same session and `pair_ref`. The transport includes
 datagrams beyond RTP, so totals need not match. A selected pair that stops
 receiving while the transport and video continue warrants checking the ICE
 nomination and media path. These counters alone do not establish the cause.
-Compare these with WebRTC keep-alive replies and remote hang-ups.
+Once video is playable, the bridge sends a WebRTC keep-alive every 30 seconds
+until the session ends. Compare the debug entries for these sends with remote
+hang-ups using `session_ref`. The hang-up log includes the reported `cause`
+when available.
 Repeated identical offers for the same active session preserve its peer and HLS
 stream. Debug logs report a pseudonymized `session_ref`, `negotiating`, `same_sdp`
 and the offer decision, without logging SDP contents. A different offer received
