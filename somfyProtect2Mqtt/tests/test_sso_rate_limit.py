@@ -33,6 +33,19 @@ def _make_sso() -> SomfyProtectSso:
     return sso
 
 
+def test_supervisor_skips_token_check_during_oauth_request():
+    """A busy OAuth session must not stall shutdown or WebSocket recovery."""
+    sso = _make_sso()
+    sso.oauth.token = {"access_token": "current"}
+    result = []
+    with sso._oauth_lock:
+        worker = threading.Thread(target=lambda: result.append(sso.get_token(blocking=False)))
+        worker.start()
+        worker.join(timeout=1)
+        assert result == [{}]
+    assert sso.get_token(blocking=False) == {"access_token": "current"}
+
+
 class TestRateLimitSleepReleasesLock:
     """_wait_for_rate_limit_reset_locked() must release the lock during sleep."""
 

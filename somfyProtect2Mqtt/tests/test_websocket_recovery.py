@@ -217,6 +217,44 @@ def test_announcement_timeout_requires_recent_ice_evidence_for_same_camera(monke
     assert state.reserve_recovery() is None
 
 
+def test_token_rotation_waits_for_playback_and_pending_start():
+    """Reconnect once after the last stream stops, even without ICE failures."""
+    state = WebsocketState(Mock())
+    ws = Mock(token={"access_token": "old"})
+    state.attach(ws)
+    assert state.reserve_recovery("old") is None
+    assert state.reserve_recovery(None) is None
+    state.start_webrtc_stream(*CAMERA)
+    state.record_video(ws, CAMERA)
+    assert state.reserve_recovery("new") is None
+    state.start_webrtc_stream(*OTHER_CAMERA)
+    state.stop_webrtc_stream(*CAMERA)
+    assert state.reserve_recovery("new") is None
+    state.stop_webrtc_stream(*OTHER_CAMERA)
+    assert state.reserve_recovery("new") is ws
+    assert state.instance is None
+    assert state.reserve_recovery("new") is None
+
+    replacement = Mock(token={"access_token": "new"})
+    state.attach(replacement)
+    assert state.reserve_recovery("new") is None
+    state.start_webrtc_stream(*CAMERA)
+    state.report_failure(replacement, CAMERA, "one", "ice_no_inbound")
+    state.report_failure(replacement, CAMERA, "two", "announcement_timeout")
+    assert state.reserve_recovery("new") is replacement
+
+
+def test_suspended_request_does_not_block_token_rotation():
+    """Keep an exhausted stream suspended across a token change."""
+    state = WebsocketState(Mock())
+    ws = Mock(token={"access_token": "old"})
+    state.attach(ws)
+    state.start_webrtc_stream(*CAMERA)
+    state.suspended.add(CAMERA)
+    assert state.reserve_recovery("new") is ws
+    assert CAMERA in state.suspended
+
+
 def test_rebuild_uses_current_token_and_replays_requested_cameras(monkeypatch):
     sso = Mock()
     sso.get_token.side_effect = [{"access_token": "old"}, {"access_token": "new"}]
