@@ -168,7 +168,10 @@ Keep changes small, follow existing patterns, and update docs if behavior change
   Omit both from `build.yaml` because Supervisor passes build arguments that override Dockerfile defaults (#329).
 - An add-on packaging release can bump `config.yaml` without changing the published application source tag.
   Do not assume the add-on version (`BUILD_VERSION`) is an application tag.
-- In the add-on repository, run `bash tests/test_somfyprotect_build.sh` (requires yq) before release.
+- For a coordinated release, publish and verify the application tag before pushing the three add-on Dockerfiles.
+  Update the shared changelog in `SomfyProtect2MQTT/CHANGELOG.md` once.
+- In the add-on repository, run `bash tests/test_somfyprotect_build.sh`, `bash tests/test_somfyprotect_config.sh`
+  and `python -m unittest discover -s SomfyProtect2MQTT-dev/tests` before release (requires yq).
 
 ## Safe Changes Checklist
 
