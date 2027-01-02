@@ -1058,15 +1058,40 @@ class WebRTCHandler:
             self._on_video_received(session_id)
 
     @staticmethod
-    async def _send_pli_to_video_receivers(video_receivers, primary_by_rtx) -> bool:
-        """Send a PLI for every video SSRC available on the given receivers."""
+    def _video_pli_sources(description) -> dict:
+        """Find retransmission mappings and unambiguous primary sources per video MID."""
+        sources = {}
+        if not description:
+            return sources
+        for media in SessionDescription.parse(description.sdp).media:
+            if media.kind != "video" or not media.port or media.direction in ("inactive", "recvonly"):
+                continue
+            primary_by_rtx = {
+                group.items[1]: group.items[0]
+                for group in media.ssrc_group
+                if group.semantic == "FID" and len(group.items) == 2
+            }
+            primary = {source.ssrc for source in media.ssrc} | set(primary_by_rtx.values())
+            primary.difference_update(primary_by_rtx)
+            sources[media.rtp.muxId] = (primary_by_rtx, primary.pop() if len(primary) == 1 else None)
+        return sources
+
+    @staticmethod
+    async def _send_pli_to_video_receivers(transceivers, sources) -> bool:
+        """Prefer received video sources, falling back to the camera's advertised primary."""
         sent = False
-        for receiver in video_receivers:
-            for ssrc in {
+        for transceiver in transceivers:
+            receiver = transceiver.receiver
+            primary_by_rtx, advertised = sources.get(getattr(transceiver, "mid", "") or "", ({}, None))
+            targets = {
                 primary_by_rtx.get(source.source, source.source) for source in receiver.getSynchronizationSources()
-            }:
+            }
+            origin = "RTP" if targets else "SDP"
+            if not targets and advertised:
+                targets.add(advertised)
+            for ssrc in targets:
                 try:
-                    LOGGER.debug("Requesting a video keyframe on the primary RTP source")
+                    LOGGER.debug(f"Requesting a video keyframe using {origin} SSRC")
                     await receiver._send_rtcp_pli(ssrc)  # pylint: disable=protected-access
                     sent = True
                 except Exception as e:  # pylint: disable=broad-exception-caught
@@ -1075,23 +1100,16 @@ class WebRTCHandler:
 
     @classmethod
     async def _request_keyframe(cls, pc) -> None:
-        """Wait briefly for a video SSRC and send a PLI once available."""
-        description = getattr(pc, "remoteDescription", None)
-        primary_by_rtx = {}
-        if description:
-            for media in SessionDescription.parse(description.sdp).media:
-                if media.kind == "video":
-                    for group in media.ssrc_group:
-                        if group.semantic == "FID" and len(group.items) == 2:
-                            primary_by_rtx[group.items[1]] = group.items[0]
+        """Request a keyframe on connection, waiting briefly if no video source is known."""
+        sources = cls._video_pli_sources(getattr(pc, "remoteDescription", None))
         deadline = time.monotonic() + PLI_WAIT_SECONDS
         while True:
             if getattr(pc, "connectionState", None) in ("closed", "failed"):
                 return
-            video_receivers = [t.receiver for t in pc.getTransceivers() if t.kind == "video"]
-            if not video_receivers:
+            video = [t for t in pc.getTransceivers() if t.kind == "video"]
+            if not video:
                 return
-            if await cls._send_pli_to_video_receivers(video_receivers, primary_by_rtx):
+            if await cls._send_pli_to_video_receivers(video, sources):
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:

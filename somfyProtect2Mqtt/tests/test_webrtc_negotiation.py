@@ -22,9 +22,10 @@ def test_dtls_answer_respects_offered_role(offered, expected):
     assert f"a=setup:{expected}\r\n" in WebRTCHandler._camera_answer(offer, answer).sdp
 
 
-def test_pli_on_rtx_uses_primary_ssrc():
+@pytest.mark.parametrize("received,expected", [(222, 111), (555, 555)])
+def test_pli_prefers_received_source_and_maps_rtx_to_primary(received, expected):
     receiver = SimpleNamespace(
-        getSynchronizationSources=lambda: [SimpleNamespace(source=222)], _send_rtcp_pli=AsyncMock()
+        getSynchronizationSources=lambda: [SimpleNamespace(source=received)], _send_rtcp_pli=AsyncMock()
     )
     offer = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc-group:FID 111 222\r\n"
     pc = SimpleNamespace(
@@ -32,7 +33,34 @@ def test_pli_on_rtx_uses_primary_ssrc():
         getTransceivers=lambda: [SimpleNamespace(kind="video", receiver=receiver)],
     )
     asyncio.run(WebRTCHandler._request_keyframe(pc))
-    receiver._send_rtcp_pli.assert_awaited_once_with(111)
+    receiver._send_rtcp_pli.assert_awaited_once_with(expected)
+
+
+@pytest.mark.parametrize(
+    "sources,expected",
+    [
+        ("a=ssrc:111 cname:camera\r\n", [111]),
+        ("a=ssrc-group:FID 111 222\r\n", [111]),
+        ("a=ssrc-group:FID 111 222\r\na=ssrc:222 cname:rtx\r\na=ssrc:111 cname:camera\r\n", [111]),
+        ("a=ssrc:111 cname:first\r\na=ssrc:222 cname:second\r\n", []),
+        ("", []),
+    ],
+)
+def test_pli_before_rtp_requires_one_primary_video_source(monkeypatch, sources, expected):
+    """Only the matching video section can supply an initial PLI target."""
+    monkeypatch.setattr("somfy_protect.webrtc_handler.PLI_WAIT_SECONDS", 0)
+    offer = (
+        "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a\r\na=ssrc:333 cname:mic\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:other\r\na=ssrc:444 cname:other\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:v\r\na=sendonly\r\n" + sources
+    )
+    receiver = SimpleNamespace(getSynchronizationSources=lambda: [], _send_rtcp_pli=AsyncMock())
+    pc = SimpleNamespace(
+        remoteDescription=RTCSessionDescription(sdp=offer, type="offer"),
+        getTransceivers=lambda: [SimpleNamespace(kind="video", mid="v", receiver=receiver)],
+    )
+    asyncio.run(WebRTCHandler._request_keyframe(pc))
+    assert [call.args[0] for call in receiver._send_rtcp_pli.await_args_list] == expected
 
 
 def test_ice_route_reports_pair_and_transport_progress_without_addresses(caplog):
@@ -109,8 +137,8 @@ def test_ice_failure_cleanup_and_qualification(discovery, inbound, reason):
     assert not handler.device_sessions
 
 
-@pytest.mark.parametrize("offer_audio", [False, True])
-def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio, caplog):
+@pytest.mark.parametrize("offer_audio,requires_pli", [(False, False), (True, False), (True, True)])
+def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio, requires_pli, caplog):
     """Negotiate an actual camera peer and receive video through the production handler."""
 
     async def scenario():
@@ -126,6 +154,15 @@ def test_camera_offer_reaches_mqtt_over_local_ice(monkeypatch, offer_audio, capl
         monkeypatch.setattr("somfy_protect.webrtc_handler.RTCPeerConnection", lambda **_: RTCPeerConnection(config))
         monkeypatch.setattr("somfy_protect.webrtc_handler.publish_snapshot_bytes", lambda *args: None)
         source = VideoStreamTrack()
+        if requires_pli:
+            # Simulate a camera that withholds all video until it receives a PLI (#302).
+            recv = source.recv
+
+            async def wait_for_pli():
+                await pli.wait()
+                return await recv()
+
+            monkeypatch.setattr(source, "recv", wait_for_pli)
         sender = camera.addTrack(source)
         handle_rtcp = sender._handle_rtcp_packet
 

@@ -357,8 +357,13 @@ pending, so valid replies to earlier requests can renew consent.
 Consent expires 30 seconds after the last valid response, and an authenticated
 403 response revokes it immediately. This handling is scoped to the Somfy
 peer and uses the pinned aioice 0.15.1 transaction implementation.
-If a Somfy Outdoor Camera plays in HD but stalls in FHD, select HD in
-the Somfy Protect app as a workaround.
+
+On connection, the bridge requests a video keyframe (PLI). If no video RTP
+has arrived yet, it can use a single primary video SSRC from the camera's
+SDP offer. Debug logs show `Requesting a video keyframe using SDP SSRC`
+when this happens. Without a clear target, the bridge waits up to five
+seconds for an incoming video source. If FHD still stalls on a Somfy
+Outdoor Camera, select HD in the Somfy Protect app as a workaround.
 
 If a session ends or the video stalls, the bridge retries after 1, 2 and 5
 seconds. Publishing video over 15 seconds resets the retry budget, so a camera
